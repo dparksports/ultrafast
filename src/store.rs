@@ -23,6 +23,10 @@ pub enum Origin {
     /// A UF-* rule found on disk with no state entry (crashed run) — the
     /// safe direction is to keep it blocked and record it.
     Adopted,
+    /// The user added this, stating intent — never a raw IP: the host they
+    /// named or the app they pointed at. Intent + note ride along so the UI
+    /// can always say WHY something is blocked in the user's own words.
+    User { intent: String, note: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +36,13 @@ pub struct Entry {
     /// The class AutoCommand recorded at block time (e.g. "Gcore (MS CDN)")
     /// — provenance only; seeded entries apply as the user chose them.
     pub class: String,
+    /// User-added blocks start as a reversible trial (24 h default): during
+    /// the trial, the silent healer AUTO-DEMOTES a block it catches breaking
+    /// foreground work (removed, explained, undoable) instead of gating and
+    /// re-arming. After the trial the block is deliberate: healer gates as
+    /// usual. serde(default): Phase 1/2 state files load unchanged.
+    #[serde(default)]
+    pub trial_until_unix: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -45,6 +56,11 @@ pub struct State {
     /// files loadable.
     #[serde(default)]
     pub heal_history: std::collections::HashMap<IpAddr, Vec<u64>>,
+    /// Global pause ("stop protecting for a while"): while active the
+    /// planner lifts all UF rules but keeps the blocked set — expiry
+    /// re-arms automatically. serde(default) for older state files.
+    #[serde(default)]
+    pub paused_until_unix: Option<u64>,
 }
 
 impl State {
@@ -132,6 +148,17 @@ pub fn plan(state: &State, uf_rule_names: &[String], now: u64) -> Vec<Op> {
 
     let mut ops = Vec::new();
 
+    // 0. Global pause: lift every UF rule, touch no state — the blocked
+    // set survives, expiry of the pause re-arms via the normal path below.
+    if let Some(until) = state.paused_until_unix {
+        if until > now {
+            for ip in &present {
+                ops.push(Op::DelRule(*ip));
+            }
+            return ops;
+        }
+    }
+
     // 1. Expired gates → blocked again.
     let expired: Vec<IpAddr> = state
         .gates
@@ -180,7 +207,48 @@ mod tests {
             origin: Origin::SeedAutoCommand,
             since_unix: 1,
             class: "test".into(),
+            trial_until_unix: None,
         }
+    }
+
+    #[test]
+    fn pause_lifts_all_rules_and_touches_no_state() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        st.blocked.insert(ip(8, 8, 8, 8), entry());
+        st.paused_until_unix = Some(500); // now = 100
+        let names = vec![
+            crate::fw::rule_name_for("9.9.9.9"),
+            crate::fw::rule_name_for("8.8.8.8"),
+        ];
+        let ops = plan(&st, &names, 100);
+        assert_eq!(
+            ops,
+            vec![Op::DelRule(ip(8, 8, 8, 8)), Op::DelRule(ip(9, 9, 9, 9))]
+        );
+        assert_eq!(st.blocked.len(), 2); // blocked set untouched
+    }
+
+    #[test]
+    fn expired_pause_re_arms() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        st.paused_until_unix = Some(50); // expired at now=100
+        let ops = plan(&st, &[], 100);
+        assert!(ops.contains(&Op::AddRule(ip(9, 9, 9, 9))));
+    }
+
+    #[test]
+    fn phase1_state_file_without_new_fields_loads() {
+        // Exactly the schema Phase 1 wrote — no trial/pause/heal fields.
+        let json = r#"{
+            "blocked": {"9.9.9.9": {"origin":"SeedAutoCommand","since_unix":1,"class":"t"}},
+            "gates": {}
+        }"#;
+        let st: State = serde_json::from_str(json).unwrap();
+        assert_eq!(st.blocked.len(), 1);
+        assert_eq!(st.paused_until_unix, None);
+        assert_eq!(st.blocked[&ip(9, 9, 9, 9)].trial_until_unix, None);
     }
 
     // ── seed parser ───────────────────────────────────────────────────────

@@ -130,6 +130,19 @@ impl Healer {
         }
         history.retain(|_, ts| !ts.is_empty());
     }
+
+    /// Trial policy: a user-added block inside its trial window that the
+    /// healer catches breaking foreground work is REMOVED (explained,
+    /// re-addable) rather than gated — non-technical users should never
+    /// have to adjudicate their own mistakes. Deliberate blocks (past
+    /// trial, or never user-added) keep the gate + auto re-block behavior.
+    pub fn should_demote(entry: &crate::store::Entry, now: u64) -> bool {
+        matches!(entry.origin, crate::store::Origin::User { .. })
+            && entry
+                .trial_until_unix
+                .map(|until| until > now)
+                .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +171,7 @@ mod tests {
                     origin: Origin::SeedAutoCommand,
                     since_unix: 1,
                     class: "t".into(),
+                    trial_until_unix: None,
                 },
             );
         }
@@ -257,5 +271,36 @@ mod tests {
         hist.insert(target, vec![1, 2, 3, 5000]);
         Healer::prune_history(&mut hist, 5100);
         assert_eq!(hist.get(&target).map(|v| v.as_slice()), Some(&[5000][..]));
+    }
+
+    // ── trial demotion ───────────────────────────────────────────────────
+
+    fn user_entry(trial: Option<u64>) -> crate::store::Entry {
+        crate::store::Entry {
+            origin: crate::store::Origin::User {
+                intent: "ads.example.com".into(),
+                note: "too noisy".into(),
+            },
+            since_unix: 1,
+            class: "user".into(),
+            trial_until_unix: trial,
+        }
+    }
+
+    #[test]
+    fn user_block_inside_trial_demotes() {
+        assert!(Healer::should_demote(&user_entry(Some(500)), 100));
+    }
+
+    #[test]
+    fn user_block_past_trial_keeps_gate_behavior() {
+        assert!(!Healer::should_demote(&user_entry(Some(50)), 100));
+    }
+
+    #[test]
+    fn non_user_blocks_never_demote() {
+        let mut e = user_entry(Some(500));
+        e.origin = crate::store::Origin::SeedAutoCommand;
+        assert!(!Healer::should_demote(&e, 100));
     }
 }

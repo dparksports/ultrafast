@@ -4,6 +4,8 @@
 
 - **Phase 0 (default):** shadow — observes everything the governor would act on and **blocks nothing**.
 - **Phase 1 (opt-in):** enforcement, **seeded from AutoCommand's own blocked list** — the IPs you already decided to block in AutoCommand become the governor's enforced set, maintained in its own `UF-BLOCK` rule namespace with gates, expiry, and crash-safe reconcile.
+- **Phase 2:** silent healing — foreground+retry opens a 10-minute gate, no dialogs.
+- **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, and a **tray app** for non-technical users.
 
 Private until ready.
 

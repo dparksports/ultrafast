@@ -13,15 +13,22 @@
 //!   ultrafast --reblock 1.2.3.4            # immediate re-block
 //!   ultrafast --status                     # state + rule convergence view
 //!
+//! Phase 2 rides along with --enforce unless --no-heal: when the FOREGROUND
+//! app keeps getting SYN_SENT-dropped against one of our blocks while a
+//! human is at the keyboard, that target is silently gated for 10 minutes
+//! and re-blocks on expiry — no dialogs.
+//!
 //! Enforce/gate/reblock require an elevated shell and only ever touch rules
 //! in the UF-BLOCK namespace.
 
 mod fw;
+mod heal;
 mod policy;
 mod shadow;
 mod store;
 mod svc;
 mod tcp;
+mod win;
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -221,9 +228,17 @@ fn run_enforce(args: &[String]) {
     let interval = flag_value(args, "--interval")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(5);
+    let no_heal = args.iter().any(|a| a == "--no-heal");
+    let heal_cfg = heal::HealConfig::default();
+    let mut healer = heal::Healer::default();
     println!(
-        "ultrafast ENFORCE — {} blocked target(s), UF-BLOCK namespace only, state: {}",
+        "ultrafast ENFORCE — {} blocked target(s), UF-BLOCK namespace only, healing {}, state: {}",
         state.blocked.len(),
+        if no_heal {
+            "OFF"
+        } else {
+            "ON (foreground+retry → 10-min gate)"
+        },
         path.display()
     );
 
@@ -237,6 +252,37 @@ fn run_enforce(args: &[String]) {
             }
             Err(e) => eprintln!("rule enumeration failed: {e}"),
         }
+
+        // ── Phase 2: silent healing ──────────────────────────────────────
+        // A stuck SYN_SENT from the FOREGROUND app against one of our
+        // blocked IPs, persisting across ticks, with a human recently at
+        // the keyboard = our block is breaking the user's current work.
+        // Gate it for 10 minutes: no dialog, no question, auto re-block on
+        // expiry. Guardrails in heal.rs; --no-heal disables the tier.
+        if !no_heal {
+            let fg = win::foreground_pid();
+            let syn: Vec<heal::SynObs> = tcp::syn_sent_all()
+                .into_iter()
+                .map(|c| heal::SynObs {
+                    pid: c.pid,
+                    remote: c.remote,
+                })
+                .collect();
+            healer.observe(&syn, fg);
+            for ip in healer.decide(&heal_cfg, &state, win::last_input_age_secs(), now()) {
+                // journal-ahead: state (gate + history budget) before rule
+                state.gates.insert(ip, now() + heal_cfg.gate_minutes * 60);
+                state.heal_history.entry(ip).or_default().push(now());
+                heal::Healer::prune_history(&mut state.heal_history, now());
+                let _ = state.save(&path);
+                let _ = fw.remove_block_rule(&ip.to_string());
+                println!(
+                    "auto-gate: {ip} for {} min — the app you were using was blocked; re-blocks automatically",
+                    heal_cfg.gate_minutes
+                );
+            }
+        }
+
         std::thread::sleep(Duration::from_secs(interval.max(1)));
     }
 }

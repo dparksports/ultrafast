@@ -39,6 +39,12 @@ pub struct State {
     pub blocked: BTreeMap<IpAddr, Entry>,
     /// ip -> gate expiry (unix seconds). A live gate suppresses its rule.
     pub gates: BTreeMap<IpAddr, u64>,
+    /// Silent-healer auto-gate history (unix seconds per target, pruned to
+    /// a rolling hour) — the per-target budget that keeps a determined
+    /// process from farming gates. serde(default) keeps Phase 1 state
+    /// files loadable.
+    #[serde(default)]
+    pub heal_history: std::collections::HashMap<IpAddr, Vec<u64>>,
 }
 
 impl State {

@@ -36,8 +36,30 @@ would block 3 target(s), carve out 2 (5 observed):
 |---|---|---|
 | 0 | Shadow observation + decision log | **shipped** |
 | 1 | Enforcement seeded from AutoCommand's blocked list; `UF-BLOCK` namespace; gates + expiry; journal-ahead state; crash reconcile | **shipped (opt-in)** |
-| 2 | Silent healing: foreground+retry correlation → temporary gate (rate-capped, reputation-vetoed, passive notice only) | planned |
+| 2 | Silent healing: foreground+retry correlation → 10-minute gate (rate-capped, activity-gated, no dialogs; `--no-heal` to disable) | **shipped (rides with `--enforce`)** |
 | 3 | Watch session: "a site isn't loading?" → observed block hits → ranked culprits → one-click permanent allow | planned |
+
+## Phase 2 — silent healing
+
+Rides with `--enforce` unless `--no-heal`. The signal needs no ETW/drop
+events: a blocked IP shows up as a **stuck SYN_SENT from the foreground
+process** — the kernel's own trace of "our block is breaking what the user
+is doing right now." Every tick:
+
+1. `GetForegroundWindow` → owning pid; `GetLastInputInfo` → is a human at
+   the keyboard (≤ 30 s)?
+2. the kernel TCP table's SYN_SENT rows for that pid, against the blocked set;
+3. persistence across ticks (one stuck SYN is noise, two is the
+   user-visible spinner);
+4. guardrails, all tested: foreground-only (background processes never
+   farm gates), input-activity gate, per-target budget (3 auto-gates per
+   rolling hour — then the block stands and it's a human-tier decision),
+   already-gated skipped, unblocked targets ignored;
+5. journal-ahead as everywhere: state (gate + budget) persists before the
+   rule comes out; expiry re-blocks automatically.
+
+One console line is the entire user-visible footprint:
+`auto-gate: 20.59.87.227 for 10 min — the app you were using was blocked; re-blocks automatically`
 
 ## Phase 1 — enforcement (opt-in)
 

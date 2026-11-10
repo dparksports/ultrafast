@@ -1,0 +1,261 @@
+//! The silent healer — pure decision core. No I/O, no OS calls: everything
+//! observable is fed in, everything decided comes out. This is the file the
+//! "never bug the user" guarantee lives or dies in, so the guardrails are
+//! explicit and tested:
+//!
+//!   1. INTENT — only connections from the FOREGROUND process count (a
+//!      background process hammering a blocked IP must never open a gate).
+//!   2. ACTIVITY — a human touched keyboard/mouse recently.
+//!   3. RETRY — the pattern persisted across consecutive observation ticks
+//!      (one stuck SYN is noise; two-plus is the user-visible spinner).
+//!   4. CAPS — per-target auto-gate budget per hour; past the budget the
+//!      block stands and the event is left for the human tiers.
+//!
+//! What the healer never does: touch anything not already in the blocked
+//! set, gate a second time while a gate is live, or run without intent.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+use crate::store::State;
+
+#[derive(Debug, Clone)]
+pub struct HealConfig {
+    /// Consecutive foreground-retry observations required before a gate.
+    pub min_consecutive_ticks: u32,
+    /// Max age of the last keyboard/mouse input for "a human is present".
+    pub input_max_age_secs: u64,
+    /// How long an auto-gate holds before automatic re-block.
+    pub gate_minutes: u64,
+    /// Auto-gates allowed per target per rolling hour.
+    pub max_auto_gates_per_hour: usize,
+}
+
+impl Default for HealConfig {
+    fn default() -> Self {
+        Self {
+            min_consecutive_ticks: 2,
+            input_max_age_secs: 30,
+            gate_minutes: 10,
+            max_auto_gates_per_hour: 3,
+        }
+    }
+}
+
+/// One observation tick's input: a SYN_SENT connection (any owning pid)
+/// plus the pid that owned the foreground window at that moment.
+#[derive(Debug, Clone)]
+pub struct SynObs {
+    pub pid: u32,
+    pub remote: IpAddr,
+}
+
+#[derive(Default)]
+pub struct Healer {
+    /// remote ip -> consecutive ticks where the FOREGROUND pid was
+    /// SYN_SENT to it. Any tick without a hit resets the counter —
+    /// persistence is the signal.
+    streaks: HashMap<IpAddr, u32>,
+}
+
+impl Healer {
+    /// Feed one tick. Only foreground-owned rows extend streaks; everything
+    /// else resets them (an IP the foreground app gave up on is no longer
+    /// being retried).
+    pub fn observe(&mut self, tick: &[SynObs], foreground: Option<u32>) {
+        let mut seen: HashMap<IpAddr, bool> = HashMap::new();
+        if let Some(fg) = foreground {
+            for o in tick {
+                if o.pid == fg {
+                    seen.insert(o.remote, true);
+                }
+            }
+        }
+        // rebuild streaks from scratch each tick — cheap, and immune to
+        // stale state
+        let mut next: HashMap<IpAddr, u32> = HashMap::new();
+        for ip in seen.keys() {
+            let carried = self.streaks.get(ip).copied().unwrap_or(0);
+            next.insert(*ip, carried + 1);
+        }
+        self.streaks = next;
+    }
+
+    /// Decide which targets to auto-gate this tick. Returns the IPs (with
+    /// the gate-until unix time implied by config); the CALLER does the
+    /// journal-ahead state write and rule removal.
+    pub fn decide(
+        &self,
+        cfg: &HealConfig,
+        state: &State,
+        input_age_secs: u64,
+        now: u64,
+    ) -> Vec<IpAddr> {
+        // ACTIVITY guard: no human, no healing.
+        if input_age_secs > cfg.input_max_age_secs {
+            return Vec::new();
+        }
+
+        let hour_ago = now.saturating_sub(3600);
+        let mut out = Vec::new();
+        for (ip, streak) in &self.streaks {
+            if *streak < cfg.min_consecutive_ticks {
+                continue;
+            }
+            // Only OUR blocks, not already gated.
+            if !state.blocked.contains_key(ip) || state.gates.contains_key(ip) {
+                continue;
+            }
+            // CAP guard: budget spent → the block stands.
+            let recent = state
+                .heal_history
+                .get(ip)
+                .map(|ts| ts.iter().filter(|t| **t > hour_ago).count())
+                .unwrap_or(0);
+            if recent >= cfg.max_auto_gates_per_hour {
+                continue;
+            }
+            out.push(*ip);
+        }
+        out.sort(); // deterministic for tests and logs
+        out
+    }
+
+    /// Prune per-target history older than an hour (callers call after
+    /// recording) — keeps the state file bounded.
+    pub fn prune_history(history: &mut HashMap<IpAddr, Vec<u64>>, now: u64) {
+        let hour_ago = now.saturating_sub(3600);
+        for ts in history.values_mut() {
+            ts.retain(|t| *t > hour_ago);
+        }
+        history.retain(|_, ts| !ts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Entry, Origin};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn obs(pid: u32, target: IpAddr) -> SynObs {
+        SynObs {
+            pid,
+            remote: target,
+        }
+    }
+
+    fn state_with(blocked: &[IpAddr]) -> State {
+        let mut s = State::default();
+        for b in blocked {
+            s.blocked.insert(
+                *b,
+                Entry {
+                    origin: Origin::SeedAutoCommand,
+                    since_unix: 1,
+                    class: "t".into(),
+                },
+            );
+        }
+        s
+    }
+
+    #[test]
+    fn foreground_retry_opens_a_gate() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(9, 9, 9, 9)]);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        assert_eq!(
+            h.decide(&HealConfig::default(), &st, 5, 1000),
+            vec![ip(9, 9, 9, 9)]
+        );
+    }
+
+    #[test]
+    fn background_process_never_opens_a_gate() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(9, 9, 9, 9)]);
+        // pid 666 hammering for many ticks, foreground is pid 7 elsewhere
+        for _ in 0..5 {
+            h.observe(&[obs(666, ip(9, 9, 9, 9))], Some(7));
+        }
+        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+    }
+
+    #[test]
+    fn single_tick_is_not_a_retry() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(9, 9, 9, 9)]);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+    }
+
+    #[test]
+    fn idle_user_means_no_healing() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(9, 9, 9, 9)]);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        // no input for 10 minutes
+        assert!(h.decide(&HealConfig::default(), &st, 600, 1000).is_empty());
+    }
+
+    #[test]
+    fn already_gated_is_not_gated_again() {
+        let mut h = Healer::default();
+        let mut st = state_with(&[ip(9, 9, 9, 9)]);
+        st.gates.insert(ip(9, 9, 9, 9), 2000);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+    }
+
+    #[test]
+    fn unblocked_targets_are_ignored() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(1, 1, 1, 1)]);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+    }
+
+    #[test]
+    fn hourly_cap_stops_the_third_gate() {
+        let cfg = HealConfig::default(); // cap = 3
+        let target = ip(9, 9, 9, 9);
+        let mut h = Healer::default();
+
+        let mut st = state_with(&[target]);
+        st.heal_history.insert(target, vec![100, 200, 300]); // 3 in the last hour
+        h.observe(&[obs(7, target)], Some(7));
+        h.observe(&[obs(7, target)], Some(7));
+        assert!(h.decide(&cfg, &st, 5, 1000).is_empty(), "budget spent");
+
+        st.heal_history.insert(target, vec![100, 200]); // only 2
+        assert_eq!(h.decide(&cfg, &st, 5, 1000), vec![target]);
+    }
+
+    #[test]
+    fn streak_resets_when_retries_stop() {
+        let mut h = Healer::default();
+        let st = state_with(&[ip(9, 9, 9, 9)]);
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        h.observe(&[], Some(7)); // foreground gave up
+        h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
+        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+    }
+
+    #[test]
+    fn history_pruning_is_bounded() {
+        let target = ip(9, 9, 9, 9);
+        let mut hist = HashMap::new();
+        hist.insert(target, vec![1, 2, 3, 5000]);
+        Healer::prune_history(&mut hist, 5100);
+        assert_eq!(hist.get(&target).map(|v| v.as_slice()), Some(&[5000][..]));
+    }
+}

@@ -17,13 +17,29 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub fn svchost_relevant_conns(pids: &HashSet<u32>) -> Vec<Conn> {
     let mut out = Vec::new();
     unsafe {
-        collect(AF_INET.0 as u32, pids, &mut out);
-        collect(AF_INET6.0 as u32, pids, &mut out);
+        collect(AF_INET.0 as u32, Some(pids), false, &mut out);
+        collect(AF_INET6.0 as u32, Some(pids), false, &mut out);
     }
     out
 }
 
-unsafe fn collect(af: u32, pids: &HashSet<u32>, out: &mut Vec<Conn>) {
+/// SYN_SENT rows for ANY owning pid — the healing pass feeds on these: a
+/// blocked IP shows up as a stuck/retried half-open connection, which is
+/// the observable trace of "our block is breaking something" without
+/// needing WFP drop events.
+pub fn syn_sent_all() -> Vec<Conn> {
+    let mut out = Vec::new();
+    unsafe {
+        collect(AF_INET.0 as u32, None, true, &mut out);
+        collect(AF_INET6.0 as u32, None, true, &mut out);
+    }
+    out
+}
+
+/// # Safety
+/// Reads the raw table into the buffer per family; row structs mirror the
+/// MIB layouts exactly (all-u32 fields, no padding surprises).
+unsafe fn collect(af: u32, pids: Option<&HashSet<u32>>, only_syn: bool, out: &mut Vec<Conn>) {
     let mut size: u32 = 0;
     // Sizing call: returns ERROR_INSUFFICIENT_BUFFER with the needed size.
     let rc = GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0);
@@ -69,11 +85,17 @@ unsafe fn collect(af: u32, pids: &HashSet<u32>, out: &mut Vec<Conn>) {
             count,
         );
         for r in rows {
-            if r.state != MIB_TCP_STATE_ESTAB && r.state != MIB_TCP_STATE_SYN_SENT {
+            if only_syn {
+                if r.state != MIB_TCP_STATE_SYN_SENT {
+                    continue;
+                }
+            } else if r.state != MIB_TCP_STATE_ESTAB && r.state != MIB_TCP_STATE_SYN_SENT {
                 continue;
             }
-            if !pids.contains(&r.pid) {
-                continue;
+            if let Some(pids) = pids {
+                if !pids.contains(&r.pid) {
+                    continue;
+                }
             }
             // dwRemoteAddr/dwRemotePort are network byte order; the u32 read
             // on little-endian needs from_be before the octet split.
@@ -108,11 +130,17 @@ unsafe fn collect(af: u32, pids: &HashSet<u32>, out: &mut Vec<Conn>) {
             count,
         );
         for r in rows {
-            if r.state != MIB_TCP_STATE_ESTAB && r.state != MIB_TCP_STATE_SYN_SENT {
+            if only_syn {
+                if r.state != MIB_TCP_STATE_SYN_SENT {
+                    continue;
+                }
+            } else if r.state != MIB_TCP_STATE_ESTAB && r.state != MIB_TCP_STATE_SYN_SENT {
                 continue;
             }
-            if !pids.contains(&r.pid) {
-                continue;
+            if let Some(pids) = pids {
+                if !pids.contains(&r.pid) {
+                    continue;
+                }
             }
             let ip = IpAddr::V6(Ipv6Addr::from(r.remote_addr));
             if ip.is_loopback() || ip.is_unspecified() {

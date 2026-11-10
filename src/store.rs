@@ -1,0 +1,300 @@
+//! Governor state: the blocked set, the gates, and the reconcile planner.
+//!
+//! Journal-ahead contract (the crash-safety lesson from AutoCommand's
+//! intercept hooks): every mutation writes STATE TO DISK FIRST, then flips
+//! the firewall rule. A crash between the two leaves state as the source of
+//! truth; the next start's reconcile converges the rules toward it, and any
+//! ambiguity fails toward BLOCKED.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Origin {
+    /// Explicitly blocked by the user in AutoCommand (seeded from blocks.txt).
+    SeedAutoCommand,
+    /// Adopted svchost egress target (--sweep).
+    Sweep,
+    /// Gate that expired — back to blocked.
+    GateExpired,
+    /// A UF-* rule found on disk with no state entry (crashed run) — the
+    /// safe direction is to keep it blocked and record it.
+    Adopted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub origin: Origin,
+    pub since_unix: u64,
+    /// The class AutoCommand recorded at block time (e.g. "Gcore (MS CDN)")
+    /// — provenance only; seeded entries apply as the user chose them.
+    pub class: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct State {
+    pub blocked: BTreeMap<IpAddr, Entry>,
+    /// ip -> gate expiry (unix seconds). A live gate suppresses its rule.
+    pub gates: BTreeMap<IpAddr, u64>,
+}
+
+impl State {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, json.as_bytes())?;
+        // Atomic replace: a torn state file must never exist.
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &Path) -> State {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Unparseable = torn/corrupt. Preserve the evidence,
+                    // start empty, and let reconcile fail toward blocked by
+                    // adopting any UF rules still registered.
+                    let _ = std::fs::rename(path, path.with_extension("corrupt"));
+                    State::default()
+                }
+            },
+            Err(_) => State::default(),
+        }
+    }
+}
+
+// ── AutoCommand seed (blocks.txt v3) ──────────────────────────────────────
+
+/// One v3 line: v3|kind|key|created|serviceKey|svcDisplay|class|origin|attrib|status|statusUtc
+pub struct SeedIp {
+    pub ip: IpAddr,
+    pub class: String,
+}
+
+/// Active (status "on") IP blocks from an AutoCommand blocks.txt. Process
+/// blocks are the app-path model, not the governor's — ignored by design.
+pub fn seed_from_blocks_txt(text: &str) -> Vec<SeedIp> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        if f.len() < 11 || f[0] != "v3" || f[1] != "ip" || f[9] != "on" {
+            continue;
+        }
+        if let Ok(ip) = f[2].trim().parse::<IpAddr>() {
+            out.push(SeedIp {
+                ip,
+                class: f[6].to_string(),
+            });
+        }
+    }
+    out
+}
+
+// ── reconcile planner (pure) ──────────────────────────────────────────────
+
+#[derive(Debug, PartialEq)]
+pub enum Op {
+    /// State gained a blocked entry (adopt/sweep/seed) — persist first, rule
+    /// already exists for Adopt.
+    StateBlocked(IpAddr, Origin),
+    /// A gate expired — state update first, then the rule goes back.
+    GateExpired(IpAddr),
+    /// Rule missing for an effectively-blocked target — add it.
+    AddRule(IpAddr),
+    /// Rule present for a gated target — remove it (state already gated).
+    DelRule(IpAddr),
+}
+
+/// Given current state and the set of OUR rule names observed in the
+/// firewall, produce the operations that converge rules to state — plus the
+/// two state-side moves (orphan adoption, gate expiry). Ordering contract
+/// for the executor: State*/GateExpired ops save state BEFORE any rule
+/// mutation; AddRule/DelRule follow.
+pub fn plan(state: &State, uf_rule_names: &[String], now: u64) -> Vec<Op> {
+    let present: BTreeSet<IpAddr> = uf_rule_names
+        .iter()
+        .filter_map(|n| n.strip_prefix(crate::fw::UF_RULE_PREFIX))
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .collect();
+
+    let mut ops = Vec::new();
+
+    // 1. Expired gates → blocked again.
+    let expired: Vec<IpAddr> = state
+        .gates
+        .iter()
+        .filter(|(_, until)| **until <= now)
+        .map(|(ip, _)| *ip)
+        .collect();
+    for ip in &expired {
+        ops.push(Op::GateExpired(*ip));
+    }
+
+    // 2. Orphan rules (registered, no state) → adopt as blocked, keep rule.
+    for ip in &present {
+        if !state.blocked.contains_key(ip) {
+            ops.push(Op::StateBlocked(*ip, Origin::Adopted));
+        }
+    }
+
+    // 3. Converge rules to (post-expiry) state.
+    let gated_now: BTreeSet<IpAddr> = state.gates.keys().copied().collect();
+    for ip in state.blocked.keys() {
+        let gated_after_expiry = gated_now.contains(ip) && !expired.contains(ip);
+        if gated_after_expiry {
+            if present.contains(ip) {
+                ops.push(Op::DelRule(*ip));
+            }
+        } else if !present.contains(ip) {
+            ops.push(Op::AddRule(*ip));
+        }
+    }
+
+    ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn entry() -> Entry {
+        Entry {
+            origin: Origin::SeedAutoCommand,
+            since_unix: 1,
+            class: "test".into(),
+        }
+    }
+
+    // ── seed parser ───────────────────────────────────────────────────────
+
+    #[test]
+    fn seed_parses_v3_active_ip_lines() {
+        let text = "v3|ip|20.59.87.227|t|svchost||Microsoft/Azure|monitor|catalog|on|t\n";
+        let s = seed_from_blocks_txt(text);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].ip, ip(20, 59, 87, 227));
+        assert_eq!(s[0].class, "Microsoft/Azure");
+    }
+
+    #[test]
+    fn seed_ignores_paused_proc_and_malformed() {
+        let text = concat!(
+            "v3|ip|1.2.3.4|t|svchost||C|o|a|off|t\n", // paused
+            "v3|proc|C:\\x.exe|t|s|d|c|o|a|on|t\n",   // app-path model
+            "v3|ip|not-an-ip|t|s|d|c|o|a|on|t\n",     // unparseable key
+            "garbage\n",
+        );
+        assert!(seed_from_blocks_txt(text).is_empty());
+    }
+
+    #[test]
+    fn seed_parses_the_real_dev_machine_file() {
+        let line = "v3|ip|92.223.96.6|2026-11-09T05:48:57.5736908Z|svchost||Gcore (MS CDN)|monitor|catalog|on|2026-11-09T05:48:57.5737265Z";
+        let s = seed_from_blocks_txt(line);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].class, "Gcore (MS CDN)");
+    }
+
+    // ── state round-trip + torn tail ──────────────────────────────────────
+
+    // Under target/ (not %TEMP%): some CI/dev sandboxes deny temp-dir
+    // creation, and these tests must run everywhere.
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let d = std::path::Path::new("target")
+            .join("ultrafast-tests")
+            .join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn state_round_trips_atomically() {
+        let p = test_dir("roundtrip").join("s.json");
+        let mut st = State::default();
+        st.blocked.insert(ip(1, 1, 1, 1), entry());
+        st.gates.insert(ip(2, 2, 2, 2), 999);
+        st.save(&p).unwrap();
+        let back = State::load(&p);
+        assert_eq!(back.blocked.len(), 1);
+        assert_eq!(back.gates.len(), 1);
+    }
+
+    #[test]
+    fn torn_state_starts_empty_and_preserves_evidence() {
+        let p = test_dir("torn").join("s.json");
+        std::fs::write(&p, b"{\"blocked\": {\"1.2.3.4\"").unwrap();
+        let st = State::load(&p);
+        assert!(st.blocked.is_empty());
+        assert!(p.with_extension("corrupt").exists());
+    }
+
+    // ── planner ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn missing_rule_is_added() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        let ops = plan(&st, &[], 100);
+        assert!(ops.contains(&Op::AddRule(ip(9, 9, 9, 9))));
+    }
+
+    #[test]
+    fn stable_state_produces_no_ops() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        let names = vec![crate::fw::rule_name_for("9.9.9.9")];
+        assert!(plan(&st, &names, 100).is_empty());
+    }
+
+    #[test]
+    fn gated_target_rule_is_removed() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        st.gates.insert(ip(9, 9, 9, 9), 500);
+        let names = vec![crate::fw::rule_name_for("9.9.9.9")];
+        let ops = plan(&st, &names, 100);
+        assert!(ops.contains(&Op::DelRule(ip(9, 9, 9, 9))));
+        assert!(!ops.contains(&Op::AddRule(ip(9, 9, 9, 9))));
+    }
+
+    #[test]
+    fn expired_gate_reblocks() {
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        st.gates.insert(ip(9, 9, 9, 9), 50); // expired at now=100
+        let names = vec![crate::fw::rule_name_for("9.9.9.9")];
+        let ops = plan(&st, &names, 100);
+        assert!(ops.contains(&Op::GateExpired(ip(9, 9, 9, 9))));
+        // rule already present → no AddRule needed; gate removal happens in
+        // state, rule stays
+        assert!(!ops.contains(&Op::AddRule(ip(9, 9, 9, 9))));
+    }
+
+    #[test]
+    fn orphan_rule_is_adopted_as_blocked() {
+        let names = vec![crate::fw::rule_name_for("3.3.3.3")];
+        let ops = plan(&State::default(), &names, 100);
+        assert!(ops.contains(&Op::StateBlocked(ip(3, 3, 3, 3), Origin::Adopted)));
+        assert!(!ops.contains(&Op::DelRule(ip(3, 3, 3, 3)))); // stays blocked
+    }
+
+    #[test]
+    fn foreign_rules_never_enter_the_plan() {
+        // Only UF-prefixed names are considered; a foreign rule name that
+        // happens to parse is invisible to the planner.
+        let names = vec!["AC-BLOCK-IP 5.5.5.5 (TCP Out)".to_string()];
+        assert!(plan(&State::default(), &names, 100).is_empty());
+    }
+}

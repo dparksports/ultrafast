@@ -1,6 +1,11 @@
 # ultrafast
 
-**The svchost egress governor — block svchost's outbound traffic by default, unblock on demand, re-block automatically.** Currently a **Phase 0 shadow build**: it observes everything the governor would act on and **blocks nothing** — there is no firewall code in this build at all.
+**The svchost egress governor — block svchost's outbound traffic by default, unblock on demand, re-block automatically.**
+
+- **Phase 0 (default):** shadow — observes everything the governor would act on and **blocks nothing**.
+- **Phase 1 (opt-in):** enforcement, **seeded from AutoCommand's own blocked list** — the IPs you already decided to block in AutoCommand become the governor's enforced set, maintained in its own `UF-BLOCK` rule namespace with gates, expiry, and crash-safe reconcile.
+
+Private until ready.
 
 From [AutoCommand](https://github.com/dparksports/autocommand): most blocks land on svchost subprocesses, and the only user-visible fix needed is "unblock that one IP." ultrafast inverts the default: svchost egress is denied unless carved out, temporarily gated, or permanently allowed — with no dialogs in the user's way.
 
@@ -29,10 +34,31 @@ would block 3 target(s), carve out 2 (5 observed):
 
 | Phase | Delivers | Status |
 |---|---|---|
-| 0 | Shadow observation + decision log | **this build** |
-| 1 | Enforcement: sweep → block → gate expiry → re-block; firewall via COM, `UF-*` rule namespace only; state journal-ahead of rule flips; startup reconcile | next |
+| 0 | Shadow observation + decision log | **shipped** |
+| 1 | Enforcement seeded from AutoCommand's blocked list; `UF-BLOCK` namespace; gates + expiry; journal-ahead state; crash reconcile | **shipped (opt-in)** |
 | 2 | Silent healing: foreground+retry correlation → temporary gate (rate-capped, reputation-vetoed, passive notice only) | planned |
 | 3 | Watch session: "a site isn't loading?" → observed block hits → ranked culprits → one-click permanent allow | planned |
+
+## Phase 1 — enforcement (opt-in)
+
+```
+# from an elevated shell
+ultrafast --enforce --from-autocommand            # enforce AutoCommand's blocked IPs
+ultrafast --enforce --from-autocommand --sweep    #   + adopt live svchost egress (carve-outs applied)
+ultrafast --gate 20.59.87.227 --for 10            # temporary 10-minute allow
+ultrafast --reblock 20.59.87.227                  # immediate re-block
+ultrafast --status                                # state + rule view (unelevated OK)
+```
+
+How it behaves:
+
+- **Seed** — `%LOCALAPPDATA%\AutoCommand\blocks.txt` is read at enforce start: every *active* (`status=on`) **ip** record becomes a blocked target, with AutoCommand's classification (e.g. `Gcore (MS CDN)`) carried as provenance. These are the user's own explicit choices, so they apply as-is; the carve-out filter (DNS/CDN) guards only the `--sweep` adoption path. Process (`proc`) records are the app-path model, not the governor's — ignored.
+- **Namespace** — one rule per target, named `UF-BLOCK <ip>` (outbound, any protocol, all profiles, block). The governor enumerates only its own prefix and never touches foreign rules — AutoCommand's `AC-BLOCK-*` rules coexist untouched.
+- **Journal-ahead** — every state mutation hits `ultrafast-state.json` (atomic temp+rename) *before* the matching rule flip. A crash between the two leaves state authoritative; the next start's reconcile converges the rules to it, and any orphaned `UF-BLOCK` rule is adopted (kept blocked) — ambiguity always fails toward blocked.
+- **Gates** — `--gate IP --for N` suppresses one target's rule for N minutes; the enforce loop re-blocks automatically on expiry. This is the Phase 2 silent-healing seam, manually driven for now.
+- **Refusal, not failure** — enforce/gate/reblock without an elevated token exit with one plain-English line; shadow mode needs no elevation at all.
+
+Verified: 21 unit tests (policy core + seed parser against the real blocks.txt line format + planner convergence matrix), clippy `-D warnings`, and an unelevated smoke of the refusal/status paths. The COM enforcement path itself needs an elevated shell on a live machine — that's the first soak step.
 
 ## Known limits of Phase 0 (observed, not guessed)
 

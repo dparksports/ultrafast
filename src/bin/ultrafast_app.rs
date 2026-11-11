@@ -1,4 +1,4 @@
-//! ultrafast-app â€” the standalone native window: the activity feed built
+//! ultrafast-app — the standalone native window: the activity feed built
 //! for READING. Every color comes from theme.rs (one token source: layered
 //! surfaces, one mint accent for interaction, pastel semantics for the
 //! feed). The window is a reader, never a second engine: it tails
@@ -36,6 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 mod events;
 #[path = "../feed.rs"]
 mod feed;
+#[path = "../paths.rs"]
+#[allow(dead_code)]
+mod paths;
 #[path = "../theme.rs"]
 mod theme;
 
@@ -47,12 +50,12 @@ const WM_STATE_TICK: u32 = WM_APP + 2;
 const TIMER_TICK: usize = 1;
 const SB_VERT: i32 = 1; // SB_VERT raw value for SCROLLBAR_CONSTANTS
 
-// â”€â”€ layout metrics (scaled by dpi/96) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── layout metrics (scaled by dpi/96) ─────────────────────────────────────
 const HEADER_H: i32 = 52;
 const ROW_H: i32 = 46;
 const SECTION_H: i32 = 34;
 const MARGIN: i32 = 28;
-const CONTENT_MAX_W: i32 = 760; // reading width â€” never a wall of text
+const CONTENT_MAX_W: i32 = 760; // reading width — never a wall of text
 const DOT_D: i32 = 7;
 
 struct Fonts {
@@ -143,7 +146,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-// â”€â”€ shared chrome rects (pure: paint and hit-test agree by construction) â”€â”€
+// ── shared chrome rects (pure: paint and hit-test agree by construction) ──
 
 fn pause_rect(ui: &Ui, label_w: i32) -> RECT {
     let s = ui.scale;
@@ -171,7 +174,7 @@ fn in_rect(rc: &RECT, pt: &POINT) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
-// â”€â”€ layout â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── layout ────────────────────────────────────────────────────────────────
 
 fn relayout(ui: &mut Ui) {
     unsafe {
@@ -274,7 +277,7 @@ fn update_scrollbar(ui: &Ui) {
     }
 }
 
-// â”€â”€ painting â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── painting ──────────────────────────────────────────────────────────────
 
 fn draw_text_h(hdc: HDC, s: &str, font: HFONT, color: u32, rc: &RECT) {
     unsafe {
@@ -375,7 +378,7 @@ fn paint(hwnd: HWND) {
                 th.window,
             );
 
-            // â”€â”€ header â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            // ── header ─────────────────────────────────────────────────
             draw_text_h(
                 hdc,
                 "ultrafast",
@@ -426,7 +429,7 @@ fn paint(hwnd: HWND) {
                 th.hairline,
             );
 
-            // â”€â”€ feed (centered reading column) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            // ── feed (centered reading column) ────────────────────────
             let cw = content_w(ui);
             let cx = (ui.client_w - cw) / 2;
             let hdr_h = HEADER_H * s / 100;
@@ -493,7 +496,7 @@ fn paint(hwnd: HWND) {
                         dot(hdc, cx, top + lr.h / 2, th.allowed);
                         draw_text_h(
                             hdc,
-                            &format!("{}  {app}  â†’  {ip}", feed::ago(*t, now)),
+                            &format!("{}  {app}  →  {ip}", feed::ago(*t, now)),
                             ui.fonts.body,
                             th.text,
                             &RECT {
@@ -527,8 +530,9 @@ fn paint(hwnd: HWND) {
                         draw_text_h(
                             hdc,
                             &format!(
-                            "{}  your new block of â€œ{intent}â€ was stopping {app} â€” removed",
-                            feed::ago(*t, now)),
+                                "{}  your new block of “{intent}” was stopping {app} — removed",
+                                feed::ago(*t, now)
+                            ),
                             ui.fonts.body,
                             th.text,
                             &RECT {
@@ -547,7 +551,7 @@ fn paint(hwnd: HWND) {
                         );
                         draw_text_h(
                             hdc,
-                            &format!("{app} â†’ {ip}"),
+                            &format!("{app} → {ip}"),
                             ui.fonts.body,
                             th.text_2,
                             &RECT {
@@ -611,9 +615,9 @@ fn paint(hwnd: HWND) {
                 }
             }
 
-            // â”€â”€ "N new â†“" pill â€” only while the reader is behind â”€â”€â”€â”€â”€â”€
+            // ── "N new ↓" pill — only while the reader is behind ──────
             if ui.pending_new > 0 {
-                let label = format!("{} new â†“", ui.pending_new);
+                let label = format!("{} new ↓", ui.pending_new);
                 let lw = measure(hdc, &ui.fonts.pill, &label);
                 let nrc = pill_rect(ui, lw);
                 pill(hdc, &nrc, th, in_rect(&nrc, &ui.mouse));
@@ -635,7 +639,7 @@ fn paint(hwnd: HWND) {
     }
 }
 
-// â”€â”€ interaction â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── interaction ───────────────────────────────────────────────────────────
 
 fn hit_button(ui: &Ui, pt: POINT) -> Option<(usize, usize)> {
     let doc = POINT {
@@ -681,17 +685,29 @@ fn on_click(hwnd: HWND, pt: POINT) {
         hit_button(ui, pt).map(|(i, b)| Some(ui.layout[i].buttons[b].1.clone()))
     });
 
+    // Actions route through the CLI against the canonical state file, the
+    // same one the engine re-reads every tick.
+    let state_arg = paths::state_default().to_string_lossy().into_owned();
     match clicked {
-        Some(Some(Action::KeepWorking { ip })) => run_cli(&["--unblock", &ip]),
-        Some(Some(Action::KeepBlocked { ip })) => run_cli(&["--reblock", &ip]),
-        Some(Some(Action::BlockAgain { ip })) => {
-            run_cli(&["--block-ip", &ip, "--note", "re-added from activity"])
+        Some(Some(Action::KeepWorking { ip })) => {
+            run_cli(&["--unblock", &ip, "--state", &state_arg])
         }
+        Some(Some(Action::KeepBlocked { ip })) => {
+            run_cli(&["--reblock", &ip, "--state", &state_arg])
+        }
+        Some(Some(Action::BlockAgain { ip })) => run_cli(&[
+            "--block-ip",
+            &ip,
+            "--note",
+            "re-added from activity",
+            "--state",
+            &state_arg,
+        ]),
         Some(None) => {
-            // pause pill or new-events pill â€” header position decides
+            // pause pill or new-events pill — header position decides
             let in_header = pt.y < HEADER_H;
             if in_header {
-                run_cli(&["--pause", "--for", "60"]);
+                run_cli(&["--pause", "--for", "60", "--state", &state_arg]);
             } else {
                 UI.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -712,10 +728,12 @@ fn on_click(hwnd: HWND, pt: POINT) {
     }
 }
 
-// â”€â”€ data refresh â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── data refresh ──────────────────────────────────────────────────────────
 
 fn refresh_events(hwnd: HWND, count: usize) {
-    let path = exe_dir().join("ultrafast-events.jsonl");
+    // The canonical stream the engine writes (pinned explicitly at spawn
+    // by the tray), so the reader always watches the real bus.
+    let path = paths::events_default();
     let evs = events::recent(&path, 60 * 60, now_unix());
     UI.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -739,7 +757,7 @@ fn refresh_events(hwnd: HWND, count: usize) {
 }
 
 fn refresh_status(hwnd: HWND) {
-    let path = exe_dir().join("ultrafast-state.json");
+    let path = paths::state_default();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => {
             let st: Option<serde_json::Value> = serde_json::from_str(&t).ok();
@@ -754,12 +772,12 @@ fn refresh_status(hwnd: HWND) {
                 .map(|u| u > now_unix())
                 .unwrap_or(false);
             if paused {
-                format!("PAUSED â€” {blocked} targets held, re-arms itself")
+                format!("PAUSED — {blocked} targets held, re-arms itself")
             } else {
-                format!("protecting â€” {blocked} targets")
+                format!("protecting — {blocked} targets")
             }
         }
-        Err(_) => "startingâ€¦".into(),
+        Err(_) => "starting…".into(),
     };
     UI.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -773,7 +791,7 @@ fn refresh_status(hwnd: HWND) {
     }
 }
 
-// â”€â”€ window proc â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── window proc ───────────────────────────────────────────────────────────
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -839,7 +857,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         clamp_scroll(ui);
                         update_scrollbar(ui);
                         if at_bottom(ui) {
-                            ui.pending_new = 0; // caught up â€” resume following
+                            ui.pending_new = 0; // caught up — resume following
                         }
                     }
                 }
@@ -920,7 +938,7 @@ fn ui_page_h() -> i32 {
     })
 }
 
-// â”€â”€ watchers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── watchers ──────────────────────────────────────────────────────────────
 
 struct SendHwnd(HWND);
 unsafe impl Send for SendHwnd {}
@@ -956,10 +974,32 @@ fn watch_state(h: SendHwnd) {
     }
 }
 
-// â”€â”€ main â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── main ──────────────────────────────────────────────────────────────────
+
+/// True when another process in this session already holds the name.
+/// The mutex handle is intentionally leaked so it outlives the message
+/// pump; window classes are per-process, so RegisterClassW alone cannot
+/// guard against a second launch.
+fn already_running(name: PCWSTR) -> bool {
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    };
+    // SYNCHRONIZE (0x00100000): enough access to ask "does it exist".
+    const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+    unsafe {
+        if OpenMutexW(SYNCHRONIZE, false, name).is_ok() {
+            return true;
+        }
+        CreateMutexW(None, true, name).is_ok_and(|h| !h.is_invalid())
+    }
+}
 
 fn main() {
     unsafe {
+        // One window, ever; the reader must never compete with itself.
+        if already_running(w!("Local\\ultrafast-app")) {
+            std::process::exit(0);
+        }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("ultrafast_app");
         let wc = WNDCLASSW {
@@ -969,7 +1009,8 @@ fn main() {
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
-            std::process::exit(0); // single instance â€” the tray owns the engine
+            std::process::exit(0); // same-process re-registration only; the
+                                   // cross-process guard is the named mutex
         }
 
         let mut rc = RECT {
@@ -1031,7 +1072,7 @@ fn main() {
                 client_h: 620,
                 pending_new: 0,
                 hover: None,
-                status: "startingâ€¦".into(),
+                status: "starting…".into(),
                 mouse: POINT::default(),
             });
         });

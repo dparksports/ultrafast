@@ -135,17 +135,31 @@ pub fn stop_everything(tray_hwnd: HWND) {
 /// The mutex handle is intentionally leaked so it outlives the message
 /// pump; window classes are per-process, so RegisterClassW alone cannot
 /// guard against a second launch.
+///
+/// Creating the mutex is what MAKES us the single instance - a successful
+/// CreateMutexW on a fresh name means "we are the first", not "one
+/// exists". (An earlier version of this guard returned creation success
+/// as already-running, which made every first launch exit silently
+/// before any window appeared.)
 pub fn already_running(name: PCWSTR) -> bool {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::{
         CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
     };
     // SYNCHRONIZE (0x00100000): enough access to ask "does it exist".
     const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
     unsafe {
+        // Another process in this session holds it.
         if OpenMutexW(SYNCHRONIZE, false, name).is_ok() {
             return true;
         }
-        CreateMutexW(None, true, name).is_ok_and(|h| !h.is_invalid())
+        // First (or, in a microsecond race, second): ERROR_ALREADY_EXISTS
+        // read immediately after the create call is the canonical
+        // lost-the-race signal; a plain success means we are the one.
+        match CreateMutexW(None, true, name) {
+            Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
+            Err(_) => false, // cannot even try to guard - proceed
+        }
     }
 }
 

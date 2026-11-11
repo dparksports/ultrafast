@@ -1,6 +1,6 @@
 [package]
 name = "ultrafast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Svchost egress governor — Phase 0 shadow build: observes, never blocks"
 license = "Apache-2.0"

@@ -258,36 +258,11 @@ fn run_enforce(args: &[String]) {
         }
     };
 
-    // Seed from AutoCommand's blocked list: explicit user choices, applied
-    // as-is (the user already decided these in AutoCommand); the class
-    // field rides along as provenance.
-    if args.iter().any(|a| a == "--from-autocommand") {
-        let blocks_txt = flag_value(args, "--seed").unwrap_or_else(default_blocks_txt);
-        match std::fs::read_to_string(&blocks_txt) {
-            Ok(text) => {
-                let seeds = store::seed_from_blocks_txt(&text);
-                let mut added = 0;
-                for s in seeds {
-                    // count only what actually landed (re-runs print 0)
-                    if let std::collections::btree_map::Entry::Vacant(v) = state.blocked.entry(s.ip)
-                    {
-                        v.insert(store::Entry {
-                            origin: Origin::SeedAutoCommand,
-                            since_unix: now(),
-                            class: s.class.clone(),
-                            trial_until_unix: None,
-                        });
-                        added += 1;
-                    }
-                }
-                out!("seed: {added} new target(s) from {blocks_txt}");
-                let _ = state.save(&path); // journal-ahead: state before rules
-            }
-            Err(e) => {
-                errout!("seed unavailable ({blocks_txt}): {e} — continuing with state only");
-            }
-        }
-    }
+    // AutoCommand seeding is CONTINUOUS (see the tick loop): under
+    // --from-autocommand, blocks.txt is re-read every tick and the seeded
+    // set is reconciled - new blocks land, revoked ones leave, and user's
+    // own ultrafast blocks are never touched. There is no one-shot
+    // startup seed to duplicate here.
 
     // Sweep adoption is opt-in: live svchost egress minus carve-outs.
     if args.iter().any(|a| a == "--sweep") {
@@ -330,6 +305,7 @@ fn run_enforce(args: &[String]) {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(5);
     let no_heal = args.iter().any(|a| a == "--no-heal");
+    let sync_autocommand = args.iter().any(|a| a == "--from-autocommand");
     let heal_cfg = heal::HealConfig::default();
     let mut healer = heal::Healer::default();
     let paused = state.paused_until_unix.map(|u| u > now()).unwrap_or(false);
@@ -359,6 +335,73 @@ fn run_enforce(args: &[String]) {
         // live in the Healer, not the state.
         let _tick_lock = store::StateLock::acquire(&lock_for(&path));
         state = State::load(&path);
+
+        // ── AutoCommand continuous sync ─────────────────────────────────
+        // blocks.txt is the user's blocklist; ultrafast follows it in both
+        // directions, every tick, under --from-autocommand. Ownership is
+        // respected: only SeedAutoCommand entries are added/removed by
+        // this; the user's own ultrafast blocks outrank the sync. Rules
+        // converge via the planner in this same tick.
+        if sync_autocommand {
+            let blocks_txt = flag_value(args, "--seed").unwrap_or_else(default_blocks_txt);
+            // unreadable this tick: no change, never mass-remove
+            if let Ok(text) = std::fs::read_to_string(&blocks_txt) {
+                let seeds = store::seed_from_blocks_txt(&text);
+                let has_seeded = state
+                    .blocked
+                    .values()
+                    .any(|e| matches!(e.origin, Origin::SeedAutoCommand));
+                if seeds.is_empty() && has_seeded {
+                    // torn/blank write while we hold seeded blocks:
+                    // never treat that as "revoke everything"
+                    errout!("autocommand sync skipped: no active ip records in {blocks_txt} (torn write?)");
+                } else {
+                    // first bulk seed would otherwise flood the activity
+                    // stream with hundreds of BlockAdded rows; state was
+                    // empty, nothing was "news" yet - console summary only
+                    let first_bulk_seed = state.blocked.is_empty();
+                    let rep = store::sync_seed(&mut state, &seeds, now());
+                    if !rep.added.is_empty() || !rep.removed.is_empty() {
+                        out!(
+                            "autocommand sync: +{} -{} target(s)",
+                            rep.added.len(),
+                            rep.removed.len()
+                        );
+                        let _ = state.save(&path); // journal-ahead
+                        let added_for_events: &[IpAddr] =
+                            if first_bulk_seed { &[] } else { &rep.added };
+                        for ip in added_for_events {
+                            log_event(
+                                args,
+                                events::Event::BlockAdded {
+                                    t: now(),
+                                    ip: ip.to_string(),
+                                    by: "autocommand".into(),
+                                    note: format!(
+                                        " {}",
+                                        seeds
+                                            .iter()
+                                            .find(|s| &s.ip == ip)
+                                            .map(|s| s.class.clone())
+                                            .unwrap_or_default()
+                                    ),
+                                },
+                            );
+                        }
+                        for ip in &rep.removed {
+                            log_event(
+                                args,
+                                events::Event::BlockRemoved {
+                                    t: now(),
+                                    ip: ip.to_string(),
+                                    why: "unblocked in AutoCommand".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         let paused_now = state.paused_until_unix.map(|u| u > now()).unwrap_or(false);
 

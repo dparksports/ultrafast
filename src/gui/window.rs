@@ -729,7 +729,7 @@ fn refresh_status(hwnd: HWND) {
     // on the elevation refusal within a second, and "starting..." forever
     // hides the one thing the user needs to know.
     let text = if !super::engine_alive() {
-        "not protecting - engine stopped, relaunch as administrator".to_string()
+        "not protecting - tray: Elevate now (UAC), or relaunch as administrator".to_string()
     } else {
         match std::fs::read_to_string(&path) {
             Ok(t) => {

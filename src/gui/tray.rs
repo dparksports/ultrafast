@@ -23,7 +23,8 @@ const M_HEADER: usize = 0;
 const M_OPEN: usize = 1001;
 const M_PAUSE: usize = 1002;
 const M_RESUME: usize = 1003;
-const M_STOP: usize = 1004;
+const M_ELEVATE: usize = 1004;
+const M_STOP: usize = 1005;
 
 /// Create the tray: message-only window (owns the callback) + the icon.
 /// Returns the hwnd; the shared pump in gui::run dispatches it.
@@ -167,12 +168,24 @@ unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let grayed = MENU_ITEM_FLAGS(MF_GRAYED.0);
     let string = MENU_ITEM_FLAGS(MF_STRING.0);
-    let items: [(usize, &str, MENU_ITEM_FLAGS); 6] = [
-        (M_HEADER, "ultrafast - protecting", grayed),
+    let elevated = crate::fw::is_elevated();
+    let header = if elevated {
+        "ultrafast - protecting"
+    } else {
+        "ultrafast - NOT protecting"
+    };
+    let items: [(usize, &str, MENU_ITEM_FLAGS); 7] = [
+        (M_HEADER, header, grayed),
         (M_HEADER, "", MENU_ITEM_FLAGS(MF_SEPARATOR.0)),
         (M_OPEN, "Open activity", string),
         (M_PAUSE, "Pause protection for 1 hour", string),
         (M_RESUME, "Resume protection now", string),
+        // the way back after a declined UAC prompt
+        (
+            M_ELEVATE,
+            "Elevate now (UAC prompt)",
+            if elevated { grayed } else { string },
+        ),
         (M_STOP, "Stop ultrafast", string),
     ];
     for (id, label, flags) in items {
@@ -206,6 +219,13 @@ unsafe fn show_menu(hwnd: HWND) {
             let state_arg = crate::paths::state_default().to_string_lossy().into_owned();
             let _ = super::spawn_self(&["--unpause", "--state", &state_arg]);
             toast("ultrafast", "Protection resumed.");
+        }
+        M_ELEVATE => {
+            // Release the single-instance hold, spawn the elevated
+            // replacement, and get out of its way.
+            super::elevate_now();
+            remove(hwnd);
+            PostQuitMessage(0);
         }
         M_STOP => super::stop_everything(hwnd),
         _ => {}

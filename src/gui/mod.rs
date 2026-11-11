@@ -17,19 +17,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow, ShowWindow,
-    TranslateMessage, MSG, SW_RESTORE, SW_SHOW,
+    TranslateMessage, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 pub(crate) const WM_NEW_EVENTS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub(crate) const WM_STATE_TICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
 static ENGINE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+/// The single-instance mutex handle, as a raw word (HANDLE is a pointer
+/// and cannot sit in a static), kept so "Elevate now" can release it
+/// before spawning the elevated replacement - otherwise the replacement
+/// would see our hold and refuse to start.
+static SINGLE_MUTEX: OnceLock<isize> = OnceLock::new();
 /// The activity window's hwnd as a raw word (HWND is not Send; the UI
 /// thread is the only writer, watchers only read it to post messages).
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -174,8 +180,78 @@ pub fn already_running(name: PCWSTR) -> bool {
         // read immediately after the create call is the canonical
         // lost-the-race signal; a plain success means we are the one.
         match CreateMutexW(None, true, name) {
-            Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
+            Ok(h) => {
+                let _ = SINGLE_MUTEX.set(h.0 as isize);
+                GetLastError() == ERROR_ALREADY_EXISTS
+            }
             Err(_) => false, // cannot even try to guard - proceed
+        }
+    }
+}
+
+/// Drop our single-instance hold so a replacement (the elevated relaunch
+/// from "Elevate now") can take it cleanly.
+pub fn release_single_instance() {
+    if let Some(raw) = SINGLE_MUTEX.get() {
+        unsafe {
+            let _ = CloseHandle(HANDLE(*raw as *mut _));
+        }
+    }
+}
+
+/// GUI entry gate: when unelevated, relaunch ourselves with the `runas`
+/// verb (one UAC prompt) and tell the caller to exit - the elevated copy
+/// is the real GUI. Returns true when the CURRENT process should continue
+/// into gui::run(): already elevated, or the user DECLINED the prompt
+/// (then the honest "not protecting" status and the tray's Elevate-now
+/// item show the way).
+///
+/// Elevation is decided BEFORE the single-instance mutex is taken, so an
+/// unelevated launcher never holds it while the elevated copy arrives.
+pub fn maybe_relaunch_elevated() -> bool {
+    if crate::fw::is_elevated() {
+        return true;
+    }
+    let Some(exe) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_string().ok())
+    else {
+        return true; // cannot determine our path; run unelevated honestly
+    };
+    unsafe {
+        let r = ShellExecuteW(
+            None,
+            w!("runas"),
+            &HSTRING::from(exe),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        // ShellExecute's classic convention: a value > 32 means success.
+        if r.0 as usize > 32 {
+            return false; // elevated copy is starting; this launcher exits
+        }
+    }
+    true // prompt declined or launch failed: fall through unelevated
+}
+
+/// Tray's "Elevate now": release the single-instance hold, spawn the
+/// elevated replacement, and let the caller quit this instance.
+pub fn elevate_now() {
+    release_single_instance();
+    if let Some(exe) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_string().ok())
+    {
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("runas"),
+                &HSTRING::from(exe),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
         }
     }
 }

@@ -190,6 +190,66 @@ pub fn seed_from_blocks_txt(text: &str) -> Vec<SeedIp> {
     out
 }
 
+// ── AutoCommand continuous sync (pure) ────────────────────────────────────
+
+/// What one sync pass changed - for events, logs and the activity feed.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncReport {
+    pub added: Vec<IpAddr>,
+    pub removed: Vec<IpAddr>,
+}
+
+/// Reconcile seeded entries with AutoCommand's CURRENT active ip set.
+/// Ownership rules, enforced here and pinned by tests:
+/// - active in blocks.txt, not blocked here -> add as SeedAutoCommand
+/// - active, blocked, seeded origin -> refresh class provenance
+/// - active, blocked, any other origin -> untouched (user outranks)
+/// - gone/off in blocks.txt, seeded origin -> remove entry + gate + heal
+///   history (AutoCommand revoked its own decision)
+/// - gone/off, any other origin -> untouched (not AutoCommand's to revoke)
+///
+/// The caller refuses to run this when the file read failed or parsed to
+/// an empty set while seeded entries exist (a torn write must never
+/// momentary-unblock everything).
+pub fn sync_seed(state: &mut State, seeds: &[SeedIp], now: u64) -> SyncReport {
+    let mut rep = SyncReport::default();
+    let active: std::collections::BTreeSet<IpAddr> = seeds.iter().map(|s| s.ip).collect();
+
+    for s in seeds {
+        match state.blocked.entry(s.ip) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(Entry {
+                    origin: Origin::SeedAutoCommand,
+                    since_unix: now,
+                    class: s.class.clone(),
+                    trial_until_unix: None,
+                });
+                rep.added.push(s.ip);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                // provenance refresh rides along, seeded entries only
+                if matches!(o.get().origin, Origin::SeedAutoCommand) {
+                    o.get_mut().class = s.class.clone();
+                }
+            }
+        }
+    }
+
+    let revoked: Vec<IpAddr> = state
+        .blocked
+        .iter()
+        .filter(|(ip, e)| matches!(e.origin, Origin::SeedAutoCommand) && !active.contains(ip))
+        .map(|(ip, _)| *ip)
+        .collect();
+    for ip in revoked {
+        state.blocked.remove(&ip);
+        state.gates.remove(&ip);
+        state.heal_history.remove(&ip);
+        rep.removed.push(ip);
+    }
+    rep
+}
+
 // ── reconcile planner (pure) ──────────────────────────────────────────────
 
 #[derive(Debug, PartialEq)]
@@ -372,6 +432,84 @@ mod tests {
         let s = seed_from_blocks_txt(line);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].class, "Gcore (MS CDN)");
+    }
+
+    // ── continuous sync ──────────────────────────────────────────────────
+
+    fn seed(ip: IpAddr, class: &str) -> SeedIp {
+        SeedIp {
+            ip,
+            class: class.into(),
+        }
+    }
+
+    #[test]
+    fn sync_adds_new_seeds_and_refreshes_provenance() {
+        let mut st = State::default();
+        st.blocked.insert(
+            ip(1, 1, 1, 1),
+            Entry {
+                origin: Origin::SeedAutoCommand,
+                since_unix: 1,
+                class: "old class".into(),
+                trial_until_unix: None,
+            },
+        );
+        let rep = sync_seed(
+            &mut st,
+            &[
+                seed(ip(1, 1, 1, 1), "new class"),
+                seed(ip(2, 2, 2, 2), "MS"),
+            ],
+            100,
+        );
+        assert_eq!(rep.added, vec![ip(2, 2, 2, 2)]);
+        assert!(rep.removed.is_empty());
+        assert_eq!(st.blocked.len(), 2);
+        assert_eq!(st.blocked[&ip(1, 1, 1, 1)].class, "new class");
+        assert_eq!(st.blocked[&ip(2, 2, 2, 2)].origin, Origin::SeedAutoCommand);
+    }
+
+    #[test]
+    fn sync_removes_revoked_seeded_entries_and_their_gates() {
+        let mut st = State::default();
+        st.blocked.insert(
+            ip(1, 1, 1, 1),
+            Entry {
+                origin: Origin::SeedAutoCommand,
+                since_unix: 1,
+                class: "t".into(),
+                trial_until_unix: None,
+            },
+        );
+        st.gates.insert(ip(1, 1, 1, 1), 999);
+        st.heal_history.insert(ip(1, 1, 1, 1), vec![100]);
+        let rep = sync_seed(&mut st, &[], 100); // AutoCommand revoked it
+        assert_eq!(rep.removed, vec![ip(1, 1, 1, 1)]);
+        assert!(st.blocked.is_empty() && st.gates.is_empty());
+        assert!(st.heal_history.is_empty());
+    }
+
+    #[test]
+    fn sync_never_touches_non_seeded_origins() {
+        let mut st = State::default();
+        st.blocked.insert(
+            ip(9, 9, 9, 9),
+            Entry {
+                origin: Origin::User {
+                    intent: "ads".into(),
+                    note: String::new(),
+                },
+                since_unix: 1,
+                class: "user".into(),
+                trial_until_unix: Some(999),
+            },
+        );
+        // user block whose IP AutoCommand no longer lists: kept as-is
+        let rep = sync_seed(&mut st, &[], 100);
+        assert!(rep.added.is_empty() && rep.removed.is_empty());
+        assert!(st.blocked.contains_key(&ip(9, 9, 9, 9)));
+        assert_eq!(st.blocked[&ip(9, 9, 9, 9)].trial_until_unix, Some(999));
     }
 
     // ── state round-trip + torn tail ──────────────────────────────────────

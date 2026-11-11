@@ -19,6 +19,8 @@
 //!   ultrafast-cli --block-host name --note why # add by intent, trial-protected
 //!   ultrafast-cli --block-ip 5.5.5.5          # (auto-undone if it breaks you)
 //!   ultrafast-cli --unblock 5.5.5.5           # any block is one command from gone
+//!   ultrafast-cli --export <file>             # blocked set as AutoCommand v3 lines
+//!   ultrafast-cli --restore [--from <file>]   # rebuild from newest backup (cloud/last-good)
 //!   ultrafast-cli --pause [--for 60] | --unpause
 //!   ultrafast-cli --stop [--why text]         # lift all UF rules, keep the
 //!                                             #   blocked set, LOG the stop
@@ -93,6 +95,16 @@ pub fn dispatch(args: &[String]) {
     }
     if args.iter().any(|a| a == "--stop") {
         run_stop(args);
+        return;
+    }
+    if args.iter().any(|a| a == "--export") {
+        if let Some(file) = flag_value(args, "--export") {
+            run_export(args, &file);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--restore") {
+        run_restore(args);
         return;
     }
     if args.iter().any(|a| a == "--gate") {
@@ -306,6 +318,9 @@ fn run_enforce(args: &[String]) {
         .unwrap_or(5);
     let no_heal = args.iter().any(|a| a == "--no-heal");
     let sync_autocommand = args.iter().any(|a| a == "--from-autocommand");
+    // TEST-ONLY (soak T11b): force one ip's rule-adds to "fail" so the
+    // drift detector's degraded/recovered transitions can be proven live.
+    let fault_ip: Option<IpAddr> = flag_value(args, "--fault-inject").and_then(|v| v.parse().ok());
     let heal_cfg = heal::HealConfig::default();
     let mut healer = heal::Healer::default();
     let paused = state.paused_until_unix.map(|u| u > now()).unwrap_or(false);
@@ -325,6 +340,12 @@ fn run_enforce(args: &[String]) {
     // activity view wants one event per (app, target) burst, not one per
     // tick. A pair seen last tick is not news; a NEW pair is.
     let mut last_attempts: HashSet<(u32, IpAddr)> = HashSet::new();
+    // drift-detector state (ephemeral, loop-local by design)
+    const DRIFT_DEBOUNCE_TICKS: u32 = 3;
+    let mut degraded_streak: u32 = 0;
+    let mut degraded_active = false;
+    // heal-cap escalation: at most one HealCapped event per target/hour
+    let mut capped_notified: HashMap<IpAddr, u64> = HashMap::new();
 
     loop {
         // The file is the bus: re-read state every tick so mutations made
@@ -368,6 +389,11 @@ fn run_enforce(args: &[String]) {
                             rep.removed.len()
                         );
                         let _ = state.save(&path); // journal-ahead
+                                                   // material change -> keep a last-good snapshot and
+                                                   // a cloud backup (synced folder) for reinstall days
+                        let _ =
+                            std::fs::write(paths::data_dir().join("blocks-last-good.txt"), &text);
+                        write_cloud_backup(&state);
                         let added_for_events: &[IpAddr] =
                             if first_bulk_seed { &[] } else { &rep.added };
                         for ip in added_for_events {
@@ -399,6 +425,64 @@ fn run_enforce(args: &[String]) {
                             );
                         }
                     }
+
+                    // heartbeat: the GUI labels staleness from this field,
+                    // so refresh it (at most once a minute) even when the
+                    // set did not change
+                    if state
+                        .last_good_sync_unix
+                        .is_none_or(|t| now().saturating_sub(t) > 60)
+                    {
+                        state.last_good_sync_unix = Some(now());
+                        let _ = state.save(&path);
+                    }
+
+                    // ── process intel: new addresses used by AutoCommand's
+                    // blocked PROCESS names become governor targets. The
+                    // proc blocks stay AutoCommand's own app-path rules;
+                    // this catches what slips past them (new path, removed
+                    // rule, reinstalled machine). Carve-outs respected.
+                    let proc_names = store::seed_proc_names(&text);
+                    if !proc_names.is_empty() {
+                        let mut adopted = 0u32;
+                        let mut exe_cache: HashMap<u32, String> = HashMap::new();
+                        for c in tcp::conns_all() {
+                            if state.blocked.contains_key(&c.remote) {
+                                continue;
+                            }
+                            if c.remote.is_loopback() || c.remote.is_unspecified() {
+                                continue;
+                            }
+                            if policy::carveout_for(
+                                c.remote,
+                                c.remote_port,
+                                &policy::seed_cdn_ranges(),
+                            )
+                            .is_some()
+                            {
+                                continue;
+                            }
+                            let name = exe_cache.entry(c.pid).or_insert_with(|| {
+                                win::exe_name_for_pid(c.pid).to_ascii_lowercase()
+                            });
+                            if proc_names.contains(name.as_str())
+                                && !state.blocked.contains_key(&c.remote)
+                            {
+                                state.blocked.entry(c.remote).or_insert(store::Entry {
+                                    origin: Origin::SeedAutoCommand,
+                                    since_unix: now(),
+                                    class: format!("autocommand-proc: {name}"),
+                                    trial_until_unix: None,
+                                });
+                                adopted += 1;
+                            }
+                        }
+                        if adopted > 0 {
+                            out!("proc intel: adopted {adopted} new target(s) from blocked processes");
+                            let _ = state.save(&path); // journal-ahead; rules follow via the planner
+                            write_cloud_backup(&state);
+                        }
+                    }
                 }
             }
         }
@@ -416,8 +500,69 @@ fn run_enforce(args: &[String]) {
         match fw.list_uf_rules() {
             Ok(rules) => {
                 let ops = store::plan(&state, &rules, now());
+                let mut present: std::collections::BTreeSet<IpAddr> = rules
+                    .iter()
+                    .filter_map(|n| n.strip_prefix(crate::fw::UF_RULE_PREFIX))
+                    .filter_map(|s| s.parse::<IpAddr>().ok())
+                    .collect();
                 for op in ops {
+                    // --fault-inject <ip> (TEST-ONLY): pretend the firewall
+                    // refuses to add this one rule, so the soak can prove
+                    // the drift detector fires and recovers.
+                    if let store::Op::AddRule(ip) = op {
+                        if fault_ip == Some(ip) {
+                            errout!("fault injection: skipping add for {ip}");
+                            continue;
+                        }
+                    }
+                    match op {
+                        store::Op::AddRule(ip) => {
+                            present.insert(ip);
+                        }
+                        store::Op::DelRule(ip) => {
+                            present.remove(&ip);
+                        }
+                        _ => {}
+                    }
                     apply_op(&mut state, &mut fw, &path, &events_path(args), op);
+                }
+
+                // ── drift detector: after planning, rules must match the
+                // effectively-blocked set. A few consecutive mismatched
+                // ticks = the firewall is refusing to converge (wedges,
+                // foreign tools fighting us) - under-protection must
+                // become VISIBLE, not sit behind a happy banner.
+                if !paused_now {
+                    let expected: std::collections::BTreeSet<IpAddr> = state
+                        .blocked
+                        .keys()
+                        .filter(|ip| !state.gates.contains_key(*ip))
+                        .copied()
+                        .collect();
+                    let missing = expected.difference(&present).count();
+                    let extra = present.difference(&expected).count();
+                    if missing > 0 || extra > 0 {
+                        degraded_streak += 1;
+                        if degraded_streak >= DRIFT_DEBOUNCE_TICKS && !degraded_active {
+                            degraded_active = true;
+                            out!("protection degraded: {missing} target(s) without rules, {extra} stray");
+                            log_event(
+                                args,
+                                events::Event::ProtectionDegraded {
+                                    t: now(),
+                                    missing,
+                                    extra,
+                                },
+                            );
+                        }
+                    } else {
+                        degraded_streak = 0;
+                        if degraded_active {
+                            degraded_active = false;
+                            out!("protection recovered: rules match the blocked set");
+                            log_event(args, events::Event::ProtectionRecovered { t: now() });
+                        }
+                    }
                 }
             }
             Err(e) => errout!("rule enumeration failed: {e}"),
@@ -482,7 +627,8 @@ fn run_enforce(args: &[String]) {
                 })
                 .collect();
             healer.observe(&syn, fg);
-            for ip in healer.decide(&heal_cfg, &state, input_age, now()) {
+            let decision = healer.decide(&heal_cfg, &state, input_age, now());
+            for ip in decision.to_gate {
                 let app = fg.map(win::exe_name_for_pid).unwrap_or_default();
                 let entry = state.blocked.get(&ip).cloned();
                 let demote = entry
@@ -535,6 +681,29 @@ fn run_enforce(args: &[String]) {
                         "auto-gate: {ip} for {} min — the app you were using was blocked; re-blocks automatically",
                         heal_cfg.gate_minutes
                     );
+                }
+            }
+
+            // Budget-capped foreground pain: the block stands (a human-tier
+            // decision now), but the user gets ONE passive nudge per target
+            // per hour toward the tray's 1-hour pause - no dialogs.
+            if let Some(fg) = fg {
+                let app = win::exe_name_for_pid(fg);
+                for ip in decision.capped {
+                    let due = capped_notified
+                        .get(&ip)
+                        .is_none_or(|t| now().saturating_sub(*t) > 3600);
+                    if due {
+                        capped_notified.insert(ip, now());
+                        log_event(
+                            args,
+                            events::Event::HealCapped {
+                                t: now(),
+                                ip: ip.to_string(),
+                                app: app.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -603,9 +772,61 @@ fn apply_op(
     }
 }
 
-fn default_blocks_txt() -> String {
+pub(crate) fn default_blocks_txt() -> String {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     format!(r"{local}\AutoCommand\blocks.txt")
+}
+
+/// Park a timestamped export of the blocked set in the user's synced
+/// folder (OneDrive/Dropbox, see paths::cloud_backup_dir), keeping the
+/// newest ten. Survives a Windows reinstall; restored with --restore.
+fn write_cloud_backup(state: &State) {
+    let Some(dir) = paths::cloud_backup_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let file = dir.join(format!("ultrafast-blocks-{}.txt", now()));
+    if std::fs::write(&file, store::export_v3(state)).is_err() {
+        return;
+    }
+    // prune to the newest ten
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut backups: Vec<_> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("ultrafast-blocks-")
+        })
+        .map(|e| e.path())
+        .collect();
+    if backups.len() > 10 {
+        backups.sort();
+        for old in &backups[..backups.len() - 10] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// The newest cloud backup (or last-good snapshot), newest first.
+fn newest_backup() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = paths::cloud_backup_dir() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            candidates.extend(rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("ultrafast-blocks-"))
+                    .unwrap_or(false)
+            }));
+        }
+    }
+    candidates.push(paths::data_dir().join("blocks-last-good.txt"));
+    candidates.sort();
+    candidates.into_iter().next_back().filter(|p| p.exists())
 }
 
 // ── gate / reblock / status ───────────────────────────────────────────────
@@ -970,5 +1191,117 @@ fn run_stop(args: &[String]) {
     out!(
         "stopped - {lifted} UF rule(s) lifted, {} target(s) kept listed; protection resumes when the engine starts",
         state.blocked.len()
+    );
+}
+
+/// Write the whole blocked set as AutoCommand v3 lines - re-importable
+/// with --restore, and droppable into a fresh AutoCommand blocks.txt.
+/// Works unelevated: it only reads state and writes a file. Park the
+/// export in a synced folder (OneDrive/Dropbox) to survive reinstalls;
+/// the engine already auto-backs up there on every material change.
+fn run_export(args: &[String], file: &str) {
+    let path = state_path(args);
+    let state = load_state(&path);
+    let n = state.blocked.len();
+    match std::fs::write(file, store::export_v3(&state)) {
+        Ok(()) => out!("exported {n} target(s) to {file}"),
+        Err(e) => {
+            errout!("export to {file} failed: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Rebuild the blocked set from a backup: `--restore --from <file>`, or
+/// the newest cloud backup / last-good snapshot when no file is given.
+/// User-origin intent survives the round trip (class "user:" prefix).
+fn run_restore(args: &[String]) {
+    if !fw::is_elevated() {
+        errout!("--restore needs an elevated shell.");
+        std::process::exit(2);
+    }
+    let src = match flag_value(args, "--from") {
+        Some(f) => PathBuf::from(f),
+        None => match newest_backup() {
+            Some(p) => p,
+            None => {
+                errout!("--restore: no backup found (cloud folder or last-good snapshot); pass --from <file>");
+                std::process::exit(2);
+            }
+        },
+    };
+    let text = match std::fs::read_to_string(&src) {
+        Ok(t) => t,
+        Err(e) => {
+            errout!("--restore: cannot read {}: {e}", src.display());
+            std::process::exit(2);
+        }
+    };
+    let entries = store::import_entries(&text);
+    if entries.is_empty() {
+        errout!("--restore: {} has no importable targets", src.display());
+        std::process::exit(2);
+    }
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
+    let Ok(mut fw) = fw::ComFirewall::new() else {
+        errout!("firewall COM unavailable");
+        std::process::exit(2);
+    };
+    let mut added = 0u32;
+    for e in entries {
+        let (ip, entry) = match e {
+            store::Imported::User(ip, intent) => (
+                ip,
+                store::Entry {
+                    origin: Origin::User {
+                        intent,
+                        note: String::new(),
+                    },
+                    since_unix: now(),
+                    class: "user".into(),
+                    trial_until_unix: None,
+                },
+            ),
+            store::Imported::Seed(ip, class) => (
+                ip,
+                store::Entry {
+                    origin: Origin::SeedAutoCommand,
+                    since_unix: now(),
+                    class,
+                    trial_until_unix: None,
+                },
+            ),
+        };
+        if state.blocked.insert(ip, entry).is_none() {
+            added += 1;
+        }
+    }
+    let _ = state.save(&path); // journal-ahead: state before rules
+                               // lift rules into place in one pass (a running engine would converge
+                               // anyway within a tick via the planner)
+    let present: HashSet<String> = fw.list_uf_rules().unwrap_or_default().into_iter().collect();
+    let mut rules_added = 0u32;
+    for ip in state.blocked.keys() {
+        if !present.contains(&fw::rule_name_for(&ip.to_string()))
+            && fw.add_block_rule(&ip.to_string()).is_ok()
+        {
+            rules_added += 1;
+        }
+    }
+    out!(
+        "restored {added} target(s) ({rules_added} rule(s) added) from {} - {} total",
+        src.display(),
+        state.blocked.len()
+    );
+    log_event(
+        args,
+        events::Event::BlockAdded {
+            t: now(),
+            ip: format!("{added} targets"),
+            by: "restore".into(),
+            note: format!(" from {}", src.display()),
+        },
     );
 }

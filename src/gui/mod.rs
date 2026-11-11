@@ -285,6 +285,7 @@ fn watch_events(h: SendHwnd) {
                 if text.len() >= offset {
                     let fresh = &text[offset..];
                     let mut n = 0usize;
+                    let mut gates = 0usize;
                     for line in fresh.lines() {
                         if line.trim().is_empty() {
                             continue;
@@ -295,19 +296,35 @@ fn watch_events(h: SendHwnd) {
                                 continue; // history: not toast-worthy
                             }
                             match ev {
-                                crate::events::Event::AutoGate { .. } => tray::toast(
-                                    "We let something through",
-                                    "An app you were using was blocked. It works now, and the block comes back by itself in 10 minutes.",
-                                ),
+                                crate::events::Event::AutoGate { .. } => gates += 1,
                                 crate::events::Event::TrialDemoted { app, .. } => tray::toast(
                                     "We undid your new block",
                                     &format!(
                                         "It was stopping {app} from working. See the activity window if you still want it."
                                     ),
                                 ),
+                                crate::events::Event::HealCapped { .. } => tray::toast(
+                                    "An app you're using is still blocked",
+                                    "Automatic passes for it are used up. The tray menu can pause protection for 1 hour.",
+                                ),
                                 _ => {}
                             }
                         }
+                    }
+                    // one toast per burst, not one per target: a site whose
+                    // few IPs all gated at once is ONE thing that happened
+                    if gates == 1 {
+                        tray::toast(
+                            "We let something through",
+                            "An app you were using was blocked. It works now, and the block comes back by itself in 10 minutes.",
+                        );
+                    } else if gates > 1 {
+                        tray::toast(
+                            "We let something through",
+                            &format!(
+                                "{gates} blocked targets were in the app's way. Passes are open for 10 minutes, then re-block automatically."
+                            ),
+                        );
                     }
                     offset = text.len();
                     first = false;

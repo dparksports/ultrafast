@@ -731,6 +731,9 @@ fn refresh_status(hwnd: HWND) {
     let text = if !super::engine_alive() {
         "not protecting - tray: Elevate now (UAC), or relaunch as administrator".to_string()
     } else {
+        // The engine's drift detector writes Degraded/Recovered events;
+        // the newest of the pair is the current truth.
+        let degraded = newest_event_is_degraded();
         match std::fs::read_to_string(&path) {
             Ok(t) => {
                 let st: Option<serde_json::Value> = serde_json::from_str(&t).ok();
@@ -744,10 +747,32 @@ fn refresh_status(hwnd: HWND) {
                     .and_then(|s| s["paused_until_unix"].as_u64())
                     .map(|u| u > now_unix())
                     .unwrap_or(false);
-                if paused {
+                let last_good = st
+                    .as_ref()
+                    .and_then(|s| s["last_good_sync_unix"].as_u64())
+                    .unwrap_or(0);
+                if degraded {
+                    "protection degraded - rules do not match the blocked set (recovering)"
+                        .to_string()
+                } else if paused {
                     format!("PAUSED - {blocked} targets held, re-arms itself")
+                } else if now_unix().saturating_sub(last_good) > 120 {
+                    // engine alive but the list has not parsed in a while
+                    format!(
+                        "protecting - {blocked} targets (last good list: {}m old)",
+                        now_unix().saturating_sub(last_good) / 60
+                    )
                 } else {
-                    format!("protecting - {blocked} targets")
+                    // the arithmetic explains itself: process blocks are
+                    // AutoCommand's own, never the governor's count
+                    let procs = std::fs::read_to_string(crate::commands::default_blocks_txt())
+                        .map(|t| crate::store::seed_proc_names(&t).len())
+                        .unwrap_or(0);
+                    if procs > 0 {
+                        format!("protecting - {blocked} ip targets ({procs} process blocks stay with AutoCommand)")
+                    } else {
+                        format!("protecting - {blocked} targets")
+                    }
                 }
             }
             Err(_) => "starting...".into(),
@@ -763,6 +788,20 @@ fn refresh_status(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
     }
+}
+
+/// True when the newest ProtectionDegraded/Recovered event pair says the
+/// firewall is not converging (the engine emits both into the stream).
+fn newest_event_is_degraded() -> bool {
+    let evs = events::recent(&paths::events_default(), 30 * 60, now_unix());
+    evs.iter()
+        .rev()
+        .find_map(|e| match e {
+            events::Event::ProtectionDegraded { .. } => Some(true),
+            events::Event::ProtectionRecovered { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 // window proc

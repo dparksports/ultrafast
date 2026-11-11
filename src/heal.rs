@@ -50,6 +50,16 @@ pub struct SynObs {
     pub remote: IpAddr,
 }
 
+/// One tick's healing decision: which targets to auto-gate (the
+/// gate-until time implied by config), and which are budget-capped -
+/// foreground pain that keeps hurting with the hourly auto-gate budget
+/// spent, the passive-escalation signal for the UI.
+#[derive(Debug, Default, PartialEq)]
+pub struct Decision {
+    pub to_gate: Vec<IpAddr>,
+    pub capped: Vec<IpAddr>,
+}
+
 #[derive(Default)]
 pub struct Healer {
     /// remote ip -> consecutive ticks where the FOREGROUND pid was
@@ -81,23 +91,23 @@ impl Healer {
         self.streaks = next;
     }
 
-    /// Decide which targets to auto-gate this tick. Returns the IPs (with
-    /// the gate-until unix time implied by config); the CALLER does the
-    /// journal-ahead state write and rule removal.
+    /// Decide this tick's healing moves. The CALLER does the journal-ahead
+    /// state write and rule removal for to_gate, and the once-per-hour
+    /// escalation event for capped.
     pub fn decide(
         &self,
         cfg: &HealConfig,
         state: &State,
         input_age_secs: u64,
         now: u64,
-    ) -> Vec<IpAddr> {
+    ) -> Decision {
         // ACTIVITY guard: no human, no healing.
         if input_age_secs > cfg.input_max_age_secs {
-            return Vec::new();
+            return Decision::default();
         }
 
         let hour_ago = now.saturating_sub(3600);
-        let mut out = Vec::new();
+        let mut d = Decision::default();
         for (ip, streak) in &self.streaks {
             if *streak < cfg.min_consecutive_ticks {
                 continue;
@@ -106,19 +116,21 @@ impl Healer {
             if !state.blocked.contains_key(ip) || state.gates.contains_key(ip) {
                 continue;
             }
-            // CAP guard: budget spent → the block stands.
+            // CAP guard: budget spent → the block stands (and escalates).
             let recent = state
                 .heal_history
                 .get(ip)
                 .map(|ts| ts.iter().filter(|t| **t > hour_ago).count())
                 .unwrap_or(0);
             if recent >= cfg.max_auto_gates_per_hour {
+                d.capped.push(*ip);
                 continue;
             }
-            out.push(*ip);
+            d.to_gate.push(*ip);
         }
-        out.sort(); // deterministic for tests and logs
-        out
+        d.to_gate.sort(); // deterministic for tests and logs
+        d.capped.sort();
+        d
     }
 
     /// Prune per-target history older than an hour (callers call after
@@ -185,7 +197,7 @@ mod tests {
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         assert_eq!(
-            h.decide(&HealConfig::default(), &st, 5, 1000),
+            h.decide(&HealConfig::default(), &st, 5, 1000).to_gate,
             vec![ip(9, 9, 9, 9)]
         );
     }
@@ -198,7 +210,10 @@ mod tests {
         for _ in 0..5 {
             h.observe(&[obs(666, ip(9, 9, 9, 9))], Some(7));
         }
-        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 5, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]
@@ -206,7 +221,10 @@ mod tests {
         let mut h = Healer::default();
         let st = state_with(&[ip(9, 9, 9, 9)]);
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
-        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 5, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]
@@ -216,7 +234,10 @@ mod tests {
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         // no input for 10 minutes
-        assert!(h.decide(&HealConfig::default(), &st, 600, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 600, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]
@@ -226,7 +247,10 @@ mod tests {
         st.gates.insert(ip(9, 9, 9, 9), 2000);
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
-        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 5, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]
@@ -235,7 +259,10 @@ mod tests {
         let st = state_with(&[ip(1, 1, 1, 1)]);
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
-        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 5, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]
@@ -248,10 +275,12 @@ mod tests {
         st.heal_history.insert(target, vec![100, 200, 300]); // 3 in the last hour
         h.observe(&[obs(7, target)], Some(7));
         h.observe(&[obs(7, target)], Some(7));
-        assert!(h.decide(&cfg, &st, 5, 1000).is_empty(), "budget spent");
+        let capped = h.decide(&cfg, &st, 5, 1000);
+        assert!(capped.to_gate.is_empty(), "budget spent");
+        assert_eq!(capped.capped, vec![target], "capped pain escalates");
 
         st.heal_history.insert(target, vec![100, 200]); // only 2
-        assert_eq!(h.decide(&cfg, &st, 5, 1000), vec![target]);
+        assert_eq!(h.decide(&cfg, &st, 5, 1000).to_gate, vec![target]);
     }
 
     #[test]
@@ -261,7 +290,10 @@ mod tests {
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
         h.observe(&[], Some(7)); // foreground gave up
         h.observe(&[obs(7, ip(9, 9, 9, 9))], Some(7));
-        assert!(h.decide(&HealConfig::default(), &st, 5, 1000).is_empty());
+        assert!(h
+            .decide(&HealConfig::default(), &st, 5, 1000)
+            .to_gate
+            .is_empty());
     }
 
     #[test]

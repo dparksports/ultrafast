@@ -36,6 +36,19 @@ pub fn syn_sent_all() -> Vec<Conn> {
     out
 }
 
+/// Established + in-flight rows for ANY owning pid — the process-intel
+/// pass feeds on these: when a process on AutoCommand's blocked-proc
+/// list is observed talking to an address, that address becomes a
+/// governor target.
+pub fn conns_all() -> Vec<Conn> {
+    let mut out = Vec::new();
+    unsafe {
+        collect(AF_INET.0 as u32, None, false, &mut out);
+        collect(AF_INET6.0 as u32, None, false, &mut out);
+    }
+    out
+}
+
 /// # Safety
 /// Reads the raw table into the buffer per family; row structs mirror the
 /// MIB layouts exactly (all-u32 fields, no padding surprises).

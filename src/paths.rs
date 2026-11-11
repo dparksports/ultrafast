@@ -43,6 +43,22 @@ pub fn shadow_default() -> PathBuf {
     data_dir().join("ultrafast-shadow.jsonl")
 }
 
+/// The user's synced-folder backup location, if one exists: OneDrive
+/// (consumer or commercial) or Dropbox, whichever is configured. The
+/// engine parks timestamped blocked-list exports here so a Windows
+/// reinstall restores from the cloud with `--restore`. No accounts, no
+/// API, offline-safe: the folder syncs when the machine does.
+pub fn cloud_backup_dir() -> Option<PathBuf> {
+    for env in ["OneDriveCommercial", "OneDrive", "Dropbox"] {
+        if let Some(dir) = std::env::var_os(env) {
+            if !dir.is_empty() {
+                return Some(PathBuf::from(&dir).join("ultrafast-backups"));
+            }
+        }
+    }
+    None
+}
+
 /// One-time migration from the pre-canonical CWD default: if the canonical
 /// state file does not exist yet but ./ultrafast-state.json (the old
 /// working-directory default) does, carry it over. Copy, never move: the

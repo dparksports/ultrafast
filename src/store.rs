@@ -61,6 +61,12 @@ pub struct State {
     /// re-arms automatically. serde(default) for older state files.
     #[serde(default)]
     pub paused_until_unix: Option<u64>,
+    /// When blocks.txt last parsed successfully (unix seconds), refreshed
+    /// at most once a minute so the GUI can label a stale list ("using
+    /// last good list") instead of looking current. serde(default) for
+    /// older state files.
+    #[serde(default)]
+    pub last_good_sync_unix: Option<u64>,
 }
 
 impl State {
@@ -172,7 +178,8 @@ pub struct SeedIp {
 }
 
 /// Active (status "on") IP blocks from an AutoCommand blocks.txt. Process
-/// blocks are the app-path model, not the governor's — ignored by design.
+/// blocks are the app-path model, not the governor's — ignored by the
+/// per-IP seed (see seed_proc_names for the process-intel side).
 pub fn seed_from_blocks_txt(text: &str) -> Vec<SeedIp> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -188,6 +195,109 @@ pub fn seed_from_blocks_txt(text: &str) -> Vec<SeedIp> {
         }
     }
     out
+}
+
+/// Lowercased image names ("bloatware.exe") of active (status "on")
+/// PROCESS records. These stay AutoCommand's own app-path enforcement;
+/// ultrafast uses them as intelligence: any NEW address such a process
+/// talks to becomes a governor target (engine tick, see commands.rs).
+pub fn seed_proc_names(text: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        if f.len() < 11 || f[0] != "v3" || f[1] != "proc" || f[9] != "on" {
+            continue;
+        }
+        let name = f[2].rsplit(['\\', '/']).next().unwrap_or("").trim();
+        if !name.is_empty() {
+            out.insert(name.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+// ── backup: export / import (AutoCommand v3 lines) ────────────────────────
+
+/// The whole blocked set as AutoCommand v3 lines - re-importable by
+/// ultrafast (--restore) and droppable into a fresh AutoCommand blocks.txt.
+/// User-origin intent survives the round trip encoded in the class field
+/// with the "user:" prefix (see import_entries).
+pub fn export_v3(state: &State) -> String {
+    let mut out = String::new();
+    for (ip, e) in &state.blocked {
+        let ts = isoish(e.since_unix);
+        let class = match &e.origin {
+            Origin::User { intent, note } => {
+                if note.is_empty() {
+                    format!("user: {intent}")
+                } else {
+                    format!("user: {intent} - {note}")
+                }
+            }
+            _ => e.class.clone(),
+        };
+        out.push_str(&format!(
+            "v3|ip|{ip}|{ts}|ultrafast|ultrafast|{class}|{}|ultrafast|on|{ts}\n",
+            origin_tag(&e.origin)
+        ));
+    }
+    out
+}
+
+fn origin_tag(o: &Origin) -> String {
+    match o {
+        Origin::SeedAutoCommand => "autocommand".into(),
+        Origin::Sweep => "sweep".into(),
+        Origin::GateExpired => "gate-expired".into(),
+        Origin::Adopted => "adopted".into(),
+        Origin::User { .. } => "user".into(),
+    }
+}
+
+/// Minimal UTC "YYYY-MM-DDTHH:MM:SSZ" from unix seconds (no chrono):
+/// days-since-epoch civil algorithm (Howard Hinnant's), good enough for
+/// provenance lines that humans read.
+fn isoish(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    let secs = unix % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// One import decision: an ip plus what its class field says it is.
+#[derive(Debug)]
+pub enum Imported {
+    Seed(IpAddr, String),
+    User(IpAddr, String /* intent */),
+}
+
+/// Parse an export (or a foreign blocks.txt): "user:"-prefixed classes
+/// come back as User-origin decisions; everything else as seeds.
+pub fn import_entries(text: &str) -> Vec<Imported> {
+    seed_from_blocks_txt(text)
+        .into_iter()
+        .map(|s| {
+            if let Some(intent) = s.class.strip_prefix("user:") {
+                Imported::User(s.ip, intent.trim().to_string())
+            } else {
+                Imported::Seed(s.ip, s.class)
+            }
+        })
+        .collect()
 }
 
 // ── AutoCommand continuous sync (pure) ────────────────────────────────────
@@ -510,6 +620,59 @@ mod tests {
         assert!(rep.added.is_empty() && rep.removed.is_empty());
         assert!(st.blocked.contains_key(&ip(9, 9, 9, 9)));
         assert_eq!(st.blocked[&ip(9, 9, 9, 9)].trial_until_unix, Some(999));
+    }
+
+    // ── proc names / export round-trip ───────────────────────────────────
+
+    #[test]
+    fn proc_names_from_active_records_only() {
+        let text = concat!(
+            "v3|proc|C:\\Tools\\Bloat.exe|t|s|d|c|o|a|on|t\n",
+            "v3|proc|C:\\x\\Other.exe|t|s|d|c|o|a|off|t\n",
+            "v3|ip|1.2.3.4|t|s|d|c|o|a|on|t\n",
+        );
+        let names = seed_proc_names(text);
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("bloat.exe"));
+    }
+
+    #[test]
+    fn export_import_round_trips_user_intent_and_seeds() {
+        let mut st = State::default();
+        st.blocked.insert(
+            ip(1, 2, 3, 4),
+            Entry {
+                origin: Origin::User {
+                    intent: "ads.example.com".into(),
+                    note: "too noisy".into(),
+                },
+                since_unix: 1_700_000_000,
+                class: "user".into(),
+                trial_until_unix: None,
+            },
+        );
+        st.blocked.insert(
+            ip(5, 6, 7, 8),
+            Entry {
+                origin: Origin::SeedAutoCommand,
+                since_unix: 1,
+                class: "Gcore (MS CDN)".into(),
+                trial_until_unix: None,
+            },
+        );
+        let text = export_v3(&st);
+        // a foreign parser (and AutoCommand itself) sees valid v3 lines
+        assert_eq!(seed_from_blocks_txt(&text).len(), 2);
+        match import_entries(&text).as_slice() {
+            [Imported::User(u, intent), Imported::Seed(s, class)] => {
+                assert_eq!(*u, ip(1, 2, 3, 4));
+                assert!(intent.contains("ads.example.com"));
+                assert!(intent.contains("too noisy"));
+                assert_eq!(*s, ip(5, 6, 7, 8));
+                assert_eq!(*class, "Gcore (MS CDN)");
+            }
+            other => panic!("unexpected import shape: {other:?}"),
+        }
     }
 
     // ── state round-trip + torn tail ──────────────────────────────────────

@@ -73,6 +73,26 @@ pub enum Event {
         t: u64,
         ip: String,
     },
+    /// The firewall refused to converge: after planning, rules still do
+    /// not match the blocked set (missing = under-protecting, extra =
+    /// over-blocking). Emitted once per transition after a debounce of
+    /// consecutive bad ticks; recovery emits ProtectionRecovered.
+    ProtectionDegraded {
+        t: u64,
+        missing: usize,
+        extra: usize,
+    },
+    ProtectionRecovered {
+        t: u64,
+    },
+    /// The silent healer's hourly auto-gate budget for a target is spent
+    /// while the foreground app is STILL being blocked by it - the
+    /// passive escalation that nudges toward the tray's 1-hour pause.
+    HealCapped {
+        t: u64,
+        ip: String,
+        app: String,
+    },
 }
 
 impl Event {
@@ -87,7 +107,10 @@ impl Event {
             | Event::Paused { t, .. }
             | Event::Unpaused { t }
             | Event::Stopped { t, .. }
-            | Event::Adopted { t, .. } => *t,
+            | Event::Adopted { t, .. }
+            | Event::ProtectionDegraded { t, .. }
+            | Event::ProtectionRecovered { t }
+            | Event::HealCapped { t, .. } => *t,
         }
     }
 }
@@ -176,6 +199,8 @@ pub fn render(events: &[Event], now: u64) -> String {
             }
             Event::Unpaused { .. } => changes.push(e),
             Event::Stopped { .. } => changes.push(e),
+            Event::ProtectionDegraded { .. } | Event::ProtectionRecovered { .. } => changes.push(e),
+            Event::HealCapped { .. } => changes.push(e),
         }
     }
 
@@ -253,6 +278,18 @@ pub fn render(events: &[Event], now: u64) -> String {
                 }
                 Event::Stopped { t, why } => s.push_str(&format!(
                     "  {}  protection STOPPED ({why}) - blocks stay listed, nothing enforced until it starts again\n",
+                    ago(*t)
+                )),
+                Event::ProtectionDegraded { t, missing, extra } => s.push_str(&format!(
+                    "  {}  PROTECTION DEGRADED - {missing} target(s) without rules, {extra} stray rule(s)\n",
+                    ago(*t)
+                )),
+                Event::ProtectionRecovered { t } => s.push_str(&format!(
+                    "  {}  protection recovered - rules match the blocked set again\n",
+                    ago(*t)
+                )),
+                Event::HealCapped { t, ip, app } => s.push_str(&format!(
+                    "  {}  {app} is still being blocked by {ip} - auto-passes used up; tray can pause for 1 hour\n",
                     ago(*t)
                 )),
                 _ => unreachable!(),

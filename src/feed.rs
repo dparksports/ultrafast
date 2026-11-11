@@ -90,7 +90,10 @@ pub fn build(events: &[Event], now: u64) -> Vec<Row> {
             | Event::GateExpired { .. }
             | Event::Adopted { .. }
             | Event::Unpaused { .. }
-            | Event::Stopped { .. } => changes.push(e),
+            | Event::Stopped { .. }
+            | Event::ProtectionDegraded { .. }
+            | Event::ProtectionRecovered { .. }
+            | Event::HealCapped { .. } => changes.push(e),
             Event::Paused { .. } => {} // expired pause is not news
         }
     }
@@ -173,6 +176,15 @@ fn change_text(e: &Event) -> Option<(u64, String)> {
         Event::Stopped { t, why } => (
             *t,
             format!("protection stopped ({why}) - resumes when ultrafast starts again"),
+        ),
+        Event::ProtectionDegraded { t, missing, extra } => (
+            *t,
+            format!("PROTECTION DEGRADED - {missing} without rules, {extra} stray"),
+        ),
+        Event::ProtectionRecovered { t } => (*t, "protection recovered - rules match again".into()),
+        Event::HealCapped { t, ip, app } => (
+            *t,
+            format!("{app} still blocked by {ip} - auto-passes used up; tray: pause 1 hour"),
         ),
         _ => return None,
     })

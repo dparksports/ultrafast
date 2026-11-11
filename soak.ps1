@@ -85,10 +85,11 @@ function Wait-For([int]$seconds, [scriptblock]$cond) {
 }
 
 $engine = $null
-function Start-Engine([switch]$NoSync) {
+function Start-Engine([switch]$NoSync, [string]$FaultIp = "") {
     $cliArgs = @("--enforce", "--interval", "1",
                  "--state", $state, "--events", $events, "--seed", $seedF)
     if (-not $NoSync) { $cliArgs = @("--from-autocommand") + $cliArgs }
+    if ($FaultIp -ne "") { $cliArgs = $cliArgs + @("--fault-inject", $FaultIp) }
     $engine = Start-Process -FilePath $Cli -ArgumentList $cliArgs -WindowStyle Hidden `
         -RedirectStandardOutput $elog -RedirectStandardError ($elog + ".err") -PassThru
     return $engine
@@ -197,6 +198,32 @@ if (Wait-For 10 { (UfRules).Count -eq 0 }) {
     }
 } else {
     Fail "T10 interop" "--pause did not lift rules while the engine ran"
+}
+
+# -- T11: drift - self-heal, then degraded via fault injection ----------
+Remove-NetFirewallRule -DisplayName ("UF-BLOCK " + $ip1) -ErrorAction SilentlyContinue
+if (Wait-For 10 { HasRule $ip1 }) {
+    Pass "T11a self-heal: hand-deleted rule restored within a tick"
+} else {
+    Fail "T11a self-heal" "rule for $ip1 not re-added after hand deletion"
+}
+
+Kill-Engine
+$engine = Start-Engine -FaultIp $ip3
+if ((Wait-For 25 { EventHas '"kind":"protection-degraded"' }) -and
+    (Wait-For 5 { -not (HasRule $ip3) })) {
+    Kill-Engine
+    $engine = Start-Engine
+    if ((Wait-For 20 { EventHas '"kind":"protection-recovered"' }) -and
+        (Wait-For 10 { HasRule $ip3 })) {
+        Pass "T11b drift detector: degraded under injected fault, recovered after"
+    } else {
+        Fail "T11b drift detector" "no recovery after the fault cleared"
+    }
+} else {
+    Kill-Engine
+    $engine = Start-Engine
+    Fail "T11b drift detector" "degraded event or missing rule not observed"
 }
 
 # -- T8: crash reconcile + orphan adoption ---------------------------------------

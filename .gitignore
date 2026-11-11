@@ -1,3 +1,10 @@
 /target
+/target-release
 ultrafast-shadow.jsonl
 *.log
+# runtime state (legacy CWD defaults; canonical home is %LOCALAPPDATA%\ultrafast)
+ultrafast-state.json
+ultrafast-state.tmp
+ultrafast-state.corrupt
+ultrafast-state.lock
+ultrafast-events.jsonl

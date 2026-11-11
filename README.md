@@ -76,13 +76,15 @@ ultrafast --status                                # state + rule view (unelevate
 
 How it behaves:
 
+- **The file is the bus** — the enforce loop re-reads state at the top of every tick, so mutations made by the CLI, tray or app (`--pause`, `--gate`, `--unblock`, `--block-host`, `--reblock`) take effect within one tick instead of being clobbered by the engine's older in-memory copy. An advisory state lock (`ultrafast-state.lock`, stolen after 30 s if a holder crashed) keeps load-save sections from interleaving across processes.
+- **Canonical home** — state, events and the shadow log default to `%LOCALAPPDATA%\ultrafast\` in all three binaries, so the console, tray and app agree no matter which directory each was launched from; a legacy `./ultrafast-state.json` migrates itself there once. `--state`/`--events`/`--log` still override.
 - **Seed** — `%LOCALAPPDATA%\AutoCommand\blocks.txt` is read at enforce start: every *active* (`status=on`) **ip** record becomes a blocked target, with AutoCommand's classification (e.g. `Gcore (MS CDN)`) carried as provenance. These are the user's own explicit choices, so they apply as-is; the carve-out filter (DNS/CDN) guards only the `--sweep` adoption path. Process (`proc`) records are the app-path model, not the governor's — ignored.
 - **Namespace** — one rule per target, named `UF-BLOCK <ip>` (outbound, any protocol, all profiles, block). The governor enumerates only its own prefix and never touches foreign rules — AutoCommand's `AC-BLOCK-*` rules coexist untouched.
 - **Journal-ahead** — every state mutation hits `ultrafast-state.json` (atomic temp+rename) *before* the matching rule flip. A crash between the two leaves state authoritative; the next start's reconcile converges the rules to it, and any orphaned `UF-BLOCK` rule is adopted (kept blocked) — ambiguity always fails toward blocked.
 - **Gates** — `--gate IP --for N` suppresses one target's rule for N minutes; the enforce loop re-blocks automatically on expiry. This is the Phase 2 silent-healing seam, manually driven for now.
 - **Refusal, not failure** — enforce/gate/reblock without an elevated token exit with one plain-English line; shadow mode needs no elevation at all.
 
-Verified: 21 unit tests (policy core + seed parser against the real blocks.txt line format + planner convergence matrix), clippy `-D warnings`, and an unelevated smoke of the refusal/status paths. The COM enforcement path itself needs an elevated shell on a live machine — that's the first soak step.
+Verified: 62 unit tests (policy core + healer guardrails + planner convergence matrix + seed parser against the real blocks.txt line format + state lock + path resolution), clippy `-D warnings`, and an unelevated smoke of the refusal/status paths. The COM enforcement path itself needs an elevated shell on a live machine — that's the first soak step.
 
 ## Known limits of Phase 0 (observed, not guessed)
 

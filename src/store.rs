@@ -92,6 +92,71 @@ impl State {
     }
 }
 
+// ── single-writer state lock (advisory, crash-safe via age steal) ────────
+
+/// The engine loop and every mutating CLI command do load→mutate→save on
+/// the same state file. The engine re-reads state each tick (the file is
+/// the bus), so correctness no longer depends on this lock — it only keeps
+/// two load→save sections from interleaving. A holder that crashed
+/// mid-section is recovered by age: anyone may steal a lock older than
+/// STALE_AFTER. `None` means somebody else is actively writing; callers
+/// proceed anyway on the journal-ahead discipline, loudly.
+pub struct StateLock {
+    path: std::path::PathBuf,
+}
+
+impl StateLock {
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+    const WAIT_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub fn acquire(path: &Path) -> Option<StateLock> {
+        Self::acquire_for(path, Self::WAIT_FOR)
+    }
+
+    pub fn acquire_for(path: &Path, wait_for: std::time::Duration) -> Option<StateLock> {
+        use std::io::Write;
+        let deadline = std::time::Instant::now() + wait_for;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Some(StateLock {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(_) => {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        let stale = meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| m.elapsed().ok())
+                            .map(|age| age > Self::STALE_AFTER)
+                            .unwrap_or(false);
+                        if stale {
+                            let _ = std::fs::remove_file(path); // crashed holder — steal
+                            continue;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 // ── AutoCommand seed (blocks.txt v3) ──────────────────────────────────────
 
 /// One v3 line: v3|kind|key|created|serviceKey|svcDisplay|class|origin|attrib|status|statusUtc
@@ -370,5 +435,33 @@ mod tests {
         // happens to parse is invisible to the planner.
         let names = vec!["AC-BLOCK-IP 5.5.5.5 (TCP Out)".to_string()];
         assert!(plan(&State::default(), &names, 100).is_empty());
+    }
+
+    // ── state lock ───────────────────────────────────────────────────────
+
+    #[test]
+    fn state_lock_is_exclusive_then_released() {
+        let p = test_dir("lock").join("s.lock");
+        let _ = std::fs::remove_file(&p);
+        let a = StateLock::acquire_for(&p, std::time::Duration::from_millis(20));
+        assert!(a.is_some());
+        // held: a second acquisition neither steals nor waits through
+        assert!(StateLock::acquire_for(&p, std::time::Duration::from_millis(20)).is_none());
+        drop(a);
+        // released: the file is gone and the lock is acquirable again
+        assert!(!p.exists());
+        assert!(StateLock::acquire_for(&p, std::time::Duration::from_millis(20)).is_some());
+    }
+
+    #[test]
+    fn stale_lock_is_stolen() {
+        let p = test_dir("lock-stale").join("s.lock");
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, b"123").unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(f);
+        assert!(StateLock::acquire_for(&p, std::time::Duration::from_millis(20)).is_some());
     }
 }

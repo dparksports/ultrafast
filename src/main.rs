@@ -1,6 +1,6 @@
-//! ultrafast â€” the svchost egress governor.
+//! ultrafast — the svchost egress governor.
 //!
-//! Phase 0 (default): shadow â€” observe svchost egress, decide, block nothing.
+//! Phase 0 (default): shadow — observe svchost egress, decide, block nothing.
 //! Phase 1 (opt-in): enforcement, seeded from AutoCommand's own blocked list.
 //!
 //! Usage:
@@ -21,9 +21,9 @@
 //! Phase 2 rides along with --enforce unless --no-heal: when the FOREGROUND
 //! app keeps getting SYN_SENT-dropped against one of our blocks while a
 //! human is at the keyboard, that target is silently gated for 10 minutes
-//! and re-blocks on expiry â€” no dialogs. User-added blocks inside their
-//! 24-hour trial are auto-REMOVED instead if they break foreground work â€”
-//! mistakes should be cheap â€” with an event recording why.
+//! and re-blocks on expiry — no dialogs. User-added blocks inside their
+//! 24-hour trial are auto-REMOVED instead if they break foreground work —
+//! mistakes should be cheap — with an event recording why.
 //!
 //! Enforce/gate/reblock/block/unblock/pause require an elevated shell and
 //! only ever touch rules in the UF-BLOCK namespace.
@@ -31,6 +31,7 @@
 mod events;
 mod fw;
 mod heal;
+mod paths;
 mod policy;
 mod shadow;
 mod store;
@@ -86,6 +87,7 @@ fn main() {
     if args.iter().any(|a| a == "--gate") {
         if let Some(ip) = flag_value(&args, "--gate") {
             run_gate(
+                &args,
                 ip,
                 flag_value(&args, "--for")
                     .and_then(|v| v.parse::<u64>().ok())
@@ -96,7 +98,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--reblock") {
         if let Some(ip) = flag_value(&args, "--reblock") {
-            run_reblock(&ip);
+            run_reblock(&args, &ip);
         }
         return;
     }
@@ -118,13 +120,26 @@ fn now() -> u64 {
 fn state_path(args: &[String]) -> PathBuf {
     flag_value(args, "--state")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ultrafast-state.json"))
+        .unwrap_or_else(paths::state_default)
 }
 
 fn events_path(args: &[String]) -> PathBuf {
     flag_value(args, "--events")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ultrafast-events.jsonl"))
+        .unwrap_or_else(paths::events_default)
+}
+
+/// Every state read goes through here so a legacy CWD-default state file
+/// migrates to the canonical home exactly once, before the first load.
+fn load_state(path: &std::path::Path) -> State {
+    paths::migrate_legacy_state();
+    State::load(path)
+}
+
+/// The advisory single-writer lock rides next to the state file (same dir,
+/// same stem) so `--state` overrides get their own lock for free.
+fn lock_for(state: &std::path::Path) -> PathBuf {
+    state.with_extension("lock")
 }
 
 fn log_event(args: &[String], ev: events::Event) {
@@ -135,7 +150,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-// â”€â”€ shadow (Phase 0) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── shadow (Phase 0) ──────────────────────────────────────────────────────
 
 fn run_shadow(args: &[String]) {
     let once = args.iter().any(|a| a == "--once");
@@ -144,9 +159,9 @@ fn run_shadow(args: &[String]) {
         .unwrap_or(5);
     let log_path = flag_value(args, "--log")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ultrafast-shadow.jsonl"));
+        .unwrap_or_else(paths::shadow_default);
 
-    println!("ultrafast â€” PHASE 0 SHADOW (observes only, blocks nothing)");
+    println!("ultrafast — PHASE 0 SHADOW (observes only, blocks nothing)");
     println!("log: {}", log_path.display());
 
     loop {
@@ -201,7 +216,7 @@ fn shadow_pass(log: &std::path::Path) -> Result<String, String> {
     Ok(shadow::summarize(&decisions))
 }
 
-// â”€â”€ enforcement (Phase 1) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── enforcement (Phase 1) ─────────────────────────────────────────────────
 
 fn run_enforce(args: &[String]) {
     if !fw::is_elevated() {
@@ -211,7 +226,10 @@ fn run_enforce(args: &[String]) {
     }
 
     let path = state_path(args);
-    let mut state = State::load(&path);
+    // One lock spans the initial load + seed + sweep: every load→save
+    // section in this process and the CLI commands takes the same lock.
+    let _boot_lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let mut fw = match fw::ComFirewall::new() {
         Ok(f) => f,
         Err(e) => {
@@ -230,19 +248,23 @@ fn run_enforce(args: &[String]) {
                 let seeds = store::seed_from_blocks_txt(&text);
                 let mut added = 0;
                 for s in seeds {
-                    state.blocked.entry(s.ip).or_insert(store::Entry {
-                        origin: Origin::SeedAutoCommand,
-                        since_unix: now(),
-                        class: s.class.clone(),
-                        trial_until_unix: None,
-                    });
-                    added += 1;
+                    // count only what actually landed (re-runs print 0)
+                    if let std::collections::btree_map::Entry::Vacant(v) = state.blocked.entry(s.ip)
+                    {
+                        v.insert(store::Entry {
+                            origin: Origin::SeedAutoCommand,
+                            since_unix: now(),
+                            class: s.class.clone(),
+                            trial_until_unix: None,
+                        });
+                        added += 1;
+                    }
                 }
-                println!("seed: {added} target(s) from {blocks_txt}");
+                println!("seed: {added} new target(s) from {blocks_txt}");
                 let _ = state.save(&path); // journal-ahead: state before rules
             }
             Err(e) => {
-                eprintln!("seed unavailable ({blocks_txt}): {e} â€” continuing with state only");
+                eprintln!("seed unavailable ({blocks_txt}): {e} — continuing with state only");
             }
         }
     }
@@ -292,12 +314,12 @@ fn run_enforce(args: &[String]) {
     let mut healer = heal::Healer::default();
     let paused = state.paused_until_unix.map(|u| u > now()).unwrap_or(false);
     println!(
-        "ultrafast ENFORCE â€” {} blocked target(s), UF-BLOCK namespace only, healing {}, {}, state: {}",
+        "ultrafast ENFORCE — {} blocked target(s), UF-BLOCK namespace only, healing {}, {}, state: {}",
         state.blocked.len(),
         if no_heal {
             "OFF"
         } else {
-            "ON (foreground+retry â†’ 10-min gate)"
+            "ON (foreground+retry → 10-min gate)"
         },
         if paused { "PAUSED" } else { "active" },
         path.display()
@@ -309,7 +331,24 @@ fn run_enforce(args: &[String]) {
     let mut last_attempts: HashSet<(u32, IpAddr)> = HashSet::new();
 
     loop {
+        // The file is the bus: re-read state every tick so mutations made
+        // by the CLI/tray/app (pause, gate, unblock, block-host, reblock)
+        // take effect here instead of being clobbered by an older
+        // in-memory copy. Everything this loop changes is persisted
+        // immediately, so a reload never loses engine work; heal streaks
+        // live in the Healer, not the state.
+        let _tick_lock = store::StateLock::acquire(&lock_for(&path));
+        state = State::load(&path);
+
         let paused_now = state.paused_until_unix.map(|u| u > now()).unwrap_or(false);
+
+        // One kernel snapshot per tick, two consumers: the blocked-attempt
+        // view and the healer see the same rows by construction.
+        let syn_snapshot = if paused_now {
+            Vec::new()
+        } else {
+            tcp::syn_sent_all()
+        };
 
         match fw.list_uf_rules() {
             Ok(rules) => {
@@ -321,13 +360,13 @@ fn run_enforce(args: &[String]) {
             Err(e) => eprintln!("rule enumeration failed: {e}"),
         }
 
-        // â”€â”€ activity: who got blocked this tick â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // ─── activity: who got blocked this tick ───────────────────────────────
         // SYN_SENT rows against an actively-blocked target = a blocked
         // attempt, any owning pid, attributed to its app for the activity
         // view. Needs no drop-log: the half-open connection IS the record.
         if !paused_now {
             let mut seen_now: HashSet<(u32, IpAddr)> = HashSet::new();
-            for c in tcp::syn_sent_all() {
+            for c in &syn_snapshot {
                 let active =
                     state.blocked.contains_key(&c.remote) && !state.gates.contains_key(&c.remote);
                 if !active {
@@ -354,19 +393,19 @@ fn run_enforce(args: &[String]) {
             last_attempts = seen_now;
         }
 
-        // â”€â”€ Phase 2: silent healing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // ─── Phase 2: silent healing ───────────────────────────────────────────
         // A stuck SYN_SENT from the FOREGROUND app against one of our
         // blocked IPs, persisting across ticks, with a human recently at
         // the keyboard = our block is breaking the user's current work.
         // Two outcomes: deliberate blocks get a 10-minute gate (auto
         // re-block); a brand-new USER block inside its trial is REMOVED
-        // outright â€” mistakes should be cheap, with an event explaining.
+        // outright — mistakes should be cheap, with an event explaining.
         // Guardrails in heal.rs; --no-heal disables the tier.
         if !no_heal && !paused_now {
             let fg = win::foreground_pid();
             let input_age = win::last_input_age_secs();
-            let syn: Vec<heal::SynObs> = tcp::syn_sent_all()
-                .into_iter()
+            let syn: Vec<heal::SynObs> = syn_snapshot
+                .iter()
                 .map(|c| heal::SynObs {
                     pid: c.pid,
                     remote: c.remote,
@@ -406,7 +445,7 @@ fn run_enforce(args: &[String]) {
                         },
                     );
                     println!(
-                        "trial block removed: {ip} â€” it was stopping the app you were using ({app}); \
+                        "trial block removed: {ip} — it was stopping the app you were using ({app}); \
                           re-add with --block-host/--block-ip if you still want it"
                     );
                 } else {
@@ -423,13 +462,14 @@ fn run_enforce(args: &[String]) {
                         },
                     );
                     println!(
-                        "auto-gate: {ip} for {} min â€” the app you were using was blocked; re-blocks automatically",
+                        "auto-gate: {ip} for {} min — the app you were using was blocked; re-blocks automatically",
                         heal_cfg.gate_minutes
                     );
                 }
             }
         }
 
+        drop(_tick_lock); // released before the sleep — CLI writers get in
         std::thread::sleep(Duration::from_secs(interval.max(1)));
     }
 }
@@ -467,7 +507,7 @@ fn apply_op(
             if let Some(e) = state.blocked.get_mut(&ip) {
                 e.origin = Origin::GateExpired;
             }
-            let _ = state.save(path); // state firstâ€¦
+            let _ = state.save(path); // state first…
             let _ = events::append(
                 ev_path,
                 &events::Event::GateExpired {
@@ -477,7 +517,7 @@ fn apply_op(
             );
             println!("gate expired: {ip} re-blocked");
             if state.blocked.contains_key(&ip) {
-                let _ = fw.add_block_rule(&ip.to_string()); // â€¦then the rule
+                let _ = fw.add_block_rule(&ip.to_string()); // …then the rule
             }
         }
         Op::AddRule(ip) => {
@@ -498,11 +538,12 @@ fn default_blocks_txt() -> String {
     format!(r"{local}\AutoCommand\blocks.txt")
 }
 
-// â”€â”€ gate / reblock / status â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── gate / reblock / status ───────────────────────────────────────────────
 
-fn run_gate(ip: String, minutes: u64) {
-    let path = PathBuf::from("ultrafast-state.json");
-    let mut state = State::load(&path);
+fn run_gate(args: &[String], ip: String, minutes: u64) {
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let ip: IpAddr = match ip.parse() {
         Ok(v) => v,
         Err(_) => {
@@ -527,12 +568,13 @@ fn run_gate(ip: String, minutes: u64) {
     state.gates.insert(ip, now() + minutes * 60);
     let _ = state.save(&path);
     let _ = fw.remove_block_rule(&ip.to_string());
-    println!("gated {ip} for {minutes} minute(s) â€” auto re-blocks on expiry");
+    println!("gated {ip} for {minutes} minute(s) — auto re-blocks on expiry");
 }
 
-fn run_reblock(ip: &str) {
-    let path = PathBuf::from("ultrafast-state.json");
-    let mut state = State::load(&path);
+fn run_reblock(args: &[String], ip: &str) {
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let ip: IpAddr = match ip.parse() {
         Ok(v) => v,
         Err(_) => {
@@ -557,7 +599,7 @@ fn run_reblock(ip: &str) {
 
 fn run_status(args: &[String]) {
     let path = state_path(args);
-    let state = State::load(&path);
+    let state = load_state(&path);
     println!("state: {}", path.display());
     println!("  blocked targets: {}", state.blocked.len());
     let trials = state
@@ -570,13 +612,13 @@ fn run_status(args: &[String]) {
     }
     if let Some(until) = state.paused_until_unix {
         if until > now() {
-            println!("  PAUSED â€” {} min left", (until - now()) / 60);
+            println!("  PAUSED — {} min left", (until - now()) / 60);
         }
     }
     println!("  live gates:       {}", state.gates.len());
     for (ip, until) in &state.gates {
         let rem = until.saturating_sub(now());
-        println!("    gated {ip} â€” {rem}s remaining");
+        println!("    gated {ip} — {rem}s remaining");
     }
     if fw::is_elevated() {
         if let Ok(mut f) = fw::ComFirewall::new() {
@@ -592,18 +634,18 @@ fn run_status(args: &[String]) {
     }
 }
 
-// â”€â”€ activity view â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── activity view ─────────────────────────────────────────────────────────
 
 fn run_recent(args: &[String]) {
     let minutes = flag_value(args, "--minutes")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(10);
     let evs = events::recent(&events_path(args), minutes * 60, now());
-    println!("ultrafast â€” last {minutes} minute(s)");
+    println!("ultrafast — last {minutes} minute(s)");
     println!("{}", events::render(&evs, now()));
 }
 
-// â”€â”€ intent-based adding (trial-protected) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── intent-based adding (trial-protected) ────────────────────────────────
 
 const TRIAL_HOURS: u64 = 24;
 
@@ -616,11 +658,11 @@ fn add_user_block(state: &mut State, ip: IpAddr, intent: &str, note: &str) -> bo
         // warn-and-proceed: a determined user can outrank the warning, but
         // the trial will undo it if it breaks foreground work
         eprintln!(
-            "warning: {ip} sits on a shared CDN â€” blocking it can also break unrelated sites"
+            "warning: {ip} sits on a shared CDN — blocking it can also break unrelated sites"
         );
     }
     if state.blocked.contains_key(&ip) {
-        println!("{ip} is already blocked â€” nothing to do");
+        println!("{ip} is already blocked — nothing to do");
         return false;
     }
     state.blocked.insert(
@@ -664,12 +706,13 @@ fn run_block_host(args: &[String], host: &str) {
         .map(|it| it.map(|a| a.ip()).collect())
         .unwrap_or_default();
     if resolved.is_empty() {
-        eprintln!("could not resolve '{host}' â€” check the name");
+        eprintln!("could not resolve '{host}' — check the name");
         std::process::exit(2);
     }
     let note = flag_value(args, "--note").unwrap_or_default();
     let path = state_path(args);
-    let mut state = State::load(&path);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let Ok(mut fw) = fw::ComFirewall::new() else {
         eprintln!("firewall COM unavailable");
         std::process::exit(2);
@@ -700,7 +743,7 @@ fn run_block_host(args: &[String], host: &str) {
         }
     }
     println!(
-        "blocked {added} address(es) behind '{host}' â€” on trial for {TRIAL_HOURS}h: \
+        "blocked {added} address(es) behind '{host}' — on trial for {TRIAL_HOURS}h: \
           if it breaks an app you're using, it removes itself and tells you why"
     );
 }
@@ -719,7 +762,8 @@ fn run_block_ip(args: &[String], ip: &str) {
     };
     let note = flag_value(args, "--note").unwrap_or_default();
     let path = state_path(args);
-    let mut state = State::load(&path);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let Ok(mut fw) = fw::ComFirewall::new() else {
         eprintln!("firewall COM unavailable");
         std::process::exit(2);
@@ -736,7 +780,7 @@ fn run_block_ip(args: &[String], ip: &str) {
                 note: note.clone(),
             },
         );
-        println!("blocked {ip} â€” on trial for {TRIAL_HOURS}h (auto-undo if it breaks you)");
+        println!("blocked {ip} — on trial for {TRIAL_HOURS}h (auto-undo if it breaks you)");
     }
 }
 
@@ -753,7 +797,8 @@ fn run_unblock(args: &[String], ip: &str) {
         }
     };
     let path = state_path(args);
-    let mut state = State::load(&path);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     let Ok(mut fw) = fw::ComFirewall::new() else {
         eprintln!("firewall COM unavailable");
         std::process::exit(2);
@@ -777,7 +822,8 @@ fn run_unblock(args: &[String], ip: &str) {
 
 fn run_pause(args: &[String], pause: bool) {
     let path = state_path(args);
-    let mut state = State::load(&path);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
     if pause {
         let minutes = flag_value(args, "--for")
             .and_then(|v| v.parse::<u64>().ok())
@@ -802,11 +848,11 @@ fn run_pause(args: &[String], pause: bool) {
                 until: now() + minutes * 60,
             },
         );
-        println!("paused for {minutes} min â€” blocked set kept, protection re-arms automatically");
+        println!("paused for {minutes} min — blocked set kept, protection re-arms automatically");
     } else {
         state.paused_until_unix = None;
         let _ = state.save(&path);
         log_event(args, events::Event::Unpaused { t: now() });
-        println!("resumed â€” the engine re-applies blocks within one tick (start it if it is not running)");
+        println!("resumed — the engine re-applies blocks within one tick (start it if it is not running)");
     }
 }

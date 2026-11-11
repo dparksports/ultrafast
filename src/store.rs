@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Origin {
-    /// Explicitly blocked by the user in AutoCommand (seeded from blocks.txt).
+    /// LEGACY (sync era): seeded from AutoCommand's blocks.txt while that
+    /// file was the source of truth. Kept so pre-ownership state files
+    /// still parse; nothing produces it anymore.
     SeedAutoCommand,
+    /// One-time migration from AutoCommand's blocks.txt when ultrafast
+    /// became the owner of the blocked list. The class field keeps
+    /// AutoCommand's classification as provenance.
+    Migrated,
     /// Adopted svchost egress target (--sweep).
     Sweep,
     /// Gate that expired — back to blocked.
@@ -23,6 +29,9 @@ pub enum Origin {
     /// A UF-* rule found on disk with no state entry (crashed run) — the
     /// safe direction is to keep it blocked and record it.
     Adopted,
+    /// Adopted because a process on the user's own watchlist
+    /// (state.proc_blocks, "--block-proc") was observed talking to it.
+    ProcWatch,
     /// The user added this, stating intent — never a raw IP: the host they
     /// named or the app they pointed at. Intent + note ride along so the UI
     /// can always say WHY something is blocked in the user's own words.
@@ -61,12 +70,20 @@ pub struct State {
     /// re-arms automatically. serde(default) for older state files.
     #[serde(default)]
     pub paused_until_unix: Option<u64>,
-    /// When blocks.txt last parsed successfully (unix seconds), refreshed
-    /// at most once a minute so the GUI can label a stale list ("using
-    /// last good list") instead of looking current. serde(default) for
-    /// older state files.
+    /// The process watchlist: lowercased exe name -> when/why the user
+    /// blocked it. Every address such a process is observed talking to
+    /// becomes a blocked target (origin ProcWatch). This is ultrafast's
+    /// own model - AutoCommand's blocks.txt is never consulted after the
+    /// one-time migration. serde(default) for older state files.
     #[serde(default)]
-    pub last_good_sync_unix: Option<u64>,
+    pub proc_blocks: BTreeMap<String, ProcWatch>,
+}
+
+/// One entry on the process watchlist ("--block-proc bloatware.exe").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcWatch {
+    pub since_unix: u64,
+    pub note: String,
 }
 
 impl State {
@@ -241,15 +258,24 @@ pub fn export_v3(state: &State) -> String {
             origin_tag(&e.origin)
         ));
     }
+    for (name, w) in &state.proc_blocks {
+        let ts = isoish(w.since_unix);
+        out.push_str(&format!(
+            "v3|proc|{name}|{ts}|ultrafast|ultrafast|{}|user|ultrafast|on|{ts}\n",
+            w.note
+        ));
+    }
     out
 }
 
 fn origin_tag(o: &Origin) -> String {
     match o {
         Origin::SeedAutoCommand => "autocommand".into(),
+        Origin::Migrated => "migrated".into(),
         Origin::Sweep => "sweep".into(),
         Origin::GateExpired => "gate-expired".into(),
         Origin::Adopted => "adopted".into(),
+        Origin::ProcWatch => "proc-watch".into(),
         Origin::User { .. } => "user".into(),
     }
 }
@@ -278,87 +304,43 @@ fn isoish(unix: u64) -> String {
     )
 }
 
-/// One import decision: an ip plus what its class field says it is.
+/// One import decision: an ip plus what its class field says it is, or a
+/// process-watchlist name.
 #[derive(Debug)]
 pub enum Imported {
     Seed(IpAddr, String),
     User(IpAddr, String /* intent */),
+    Proc(String, String /* note */),
+}
+
+/// What one import produced.
+#[derive(Debug, Default)]
+pub struct ImportResult {
+    pub entries: Vec<Imported>,
+    pub procs: Vec<Imported>,
 }
 
 /// Parse an export (or a foreign blocks.txt): "user:"-prefixed classes
-/// come back as User-origin decisions; everything else as seeds.
-pub fn import_entries(text: &str) -> Vec<Imported> {
-    seed_from_blocks_txt(text)
-        .into_iter()
-        .map(|s| {
-            if let Some(intent) = s.class.strip_prefix("user:") {
-                Imported::User(s.ip, intent.trim().to_string())
-            } else {
-                Imported::Seed(s.ip, s.class)
-            }
-        })
-        .collect()
-}
-
-// ── AutoCommand continuous sync (pure) ────────────────────────────────────
-
-/// What one sync pass changed - for events, logs and the activity feed.
-#[derive(Debug, Default, PartialEq)]
-pub struct SyncReport {
-    pub added: Vec<IpAddr>,
-    pub removed: Vec<IpAddr>,
-}
-
-/// Reconcile seeded entries with AutoCommand's CURRENT active ip set.
-/// Ownership rules, enforced here and pinned by tests:
-/// - active in blocks.txt, not blocked here -> add as SeedAutoCommand
-/// - active, blocked, seeded origin -> refresh class provenance
-/// - active, blocked, any other origin -> untouched (user outranks)
-/// - gone/off in blocks.txt, seeded origin -> remove entry + gate + heal
-///   history (AutoCommand revoked its own decision)
-/// - gone/off, any other origin -> untouched (not AutoCommand's to revoke)
-///
-/// The caller refuses to run this when the file read failed or parsed to
-/// an empty set while seeded entries exist (a torn write must never
-/// momentary-unblock everything).
-pub fn sync_seed(state: &mut State, seeds: &[SeedIp], now: u64) -> SyncReport {
-    let mut rep = SyncReport::default();
-    let active: std::collections::BTreeSet<IpAddr> = seeds.iter().map(|s| s.ip).collect();
-
-    for s in seeds {
-        match state.blocked.entry(s.ip) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(Entry {
-                    origin: Origin::SeedAutoCommand,
-                    since_unix: now,
-                    class: s.class.clone(),
-                    trial_until_unix: None,
-                });
-                rep.added.push(s.ip);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                // provenance refresh rides along, seeded entries only
-                if matches!(o.get().origin, Origin::SeedAutoCommand) {
-                    o.get_mut().class = s.class.clone();
-                }
-            }
+/// come back as User-origin decisions; everything else as seeds; active
+/// proc records become watchlist entries.
+pub fn import_entries(text: &str) -> ImportResult {
+    let mut out = ImportResult::default();
+    for s in seed_from_blocks_txt(text) {
+        if let Some(intent) = s.class.strip_prefix("user:") {
+            out.entries
+                .push(Imported::User(s.ip, intent.trim().to_string()));
+        } else {
+            out.entries.push(Imported::Seed(s.ip, s.class));
         }
     }
-
-    let revoked: Vec<IpAddr> = state
-        .blocked
-        .iter()
-        .filter(|(ip, e)| matches!(e.origin, Origin::SeedAutoCommand) && !active.contains(ip))
-        .map(|(ip, _)| *ip)
-        .collect();
-    for ip in revoked {
-        state.blocked.remove(&ip);
-        state.gates.remove(&ip);
-        state.heal_history.remove(&ip);
-        rep.removed.push(ip);
+    for name in seed_proc_names(text) {
+        out.procs.push(Imported::Proc(name, String::new()));
     }
-    rep
+    out
 }
+
+// (The continuous AutoCommand sync lived here until ultrafast became the
+// owner of the blocked list; the one-time migration replaced it.)
 
 // ── reconcile planner (pure) ──────────────────────────────────────────────
 
@@ -437,6 +419,11 @@ pub fn plan(state: &State, uf_rule_names: &[String], now: u64) -> Vec<Op> {
     }
 
     ops
+}
+
+/// Public timestamp formatter for export/publish headers.
+pub fn export_timestamp(unix: u64) -> String {
+    isoish(unix)
 }
 
 #[cfg(test)]
@@ -546,82 +533,6 @@ mod tests {
 
     // ── continuous sync ──────────────────────────────────────────────────
 
-    fn seed(ip: IpAddr, class: &str) -> SeedIp {
-        SeedIp {
-            ip,
-            class: class.into(),
-        }
-    }
-
-    #[test]
-    fn sync_adds_new_seeds_and_refreshes_provenance() {
-        let mut st = State::default();
-        st.blocked.insert(
-            ip(1, 1, 1, 1),
-            Entry {
-                origin: Origin::SeedAutoCommand,
-                since_unix: 1,
-                class: "old class".into(),
-                trial_until_unix: None,
-            },
-        );
-        let rep = sync_seed(
-            &mut st,
-            &[
-                seed(ip(1, 1, 1, 1), "new class"),
-                seed(ip(2, 2, 2, 2), "MS"),
-            ],
-            100,
-        );
-        assert_eq!(rep.added, vec![ip(2, 2, 2, 2)]);
-        assert!(rep.removed.is_empty());
-        assert_eq!(st.blocked.len(), 2);
-        assert_eq!(st.blocked[&ip(1, 1, 1, 1)].class, "new class");
-        assert_eq!(st.blocked[&ip(2, 2, 2, 2)].origin, Origin::SeedAutoCommand);
-    }
-
-    #[test]
-    fn sync_removes_revoked_seeded_entries_and_their_gates() {
-        let mut st = State::default();
-        st.blocked.insert(
-            ip(1, 1, 1, 1),
-            Entry {
-                origin: Origin::SeedAutoCommand,
-                since_unix: 1,
-                class: "t".into(),
-                trial_until_unix: None,
-            },
-        );
-        st.gates.insert(ip(1, 1, 1, 1), 999);
-        st.heal_history.insert(ip(1, 1, 1, 1), vec![100]);
-        let rep = sync_seed(&mut st, &[], 100); // AutoCommand revoked it
-        assert_eq!(rep.removed, vec![ip(1, 1, 1, 1)]);
-        assert!(st.blocked.is_empty() && st.gates.is_empty());
-        assert!(st.heal_history.is_empty());
-    }
-
-    #[test]
-    fn sync_never_touches_non_seeded_origins() {
-        let mut st = State::default();
-        st.blocked.insert(
-            ip(9, 9, 9, 9),
-            Entry {
-                origin: Origin::User {
-                    intent: "ads".into(),
-                    note: String::new(),
-                },
-                since_unix: 1,
-                class: "user".into(),
-                trial_until_unix: Some(999),
-            },
-        );
-        // user block whose IP AutoCommand no longer lists: kept as-is
-        let rep = sync_seed(&mut st, &[], 100);
-        assert!(rep.added.is_empty() && rep.removed.is_empty());
-        assert!(st.blocked.contains_key(&ip(9, 9, 9, 9)));
-        assert_eq!(st.blocked[&ip(9, 9, 9, 9)].trial_until_unix, Some(999));
-    }
-
     // ── proc names / export round-trip ───────────────────────────────────
 
     #[test]
@@ -660,10 +571,19 @@ mod tests {
                 trial_until_unix: None,
             },
         );
+        st.proc_blocks.insert(
+            "bloat.exe".into(),
+            ProcWatch {
+                since_unix: 1,
+                note: "too chatty".into(),
+            },
+        );
         let text = export_v3(&st);
         // a foreign parser (and AutoCommand itself) sees valid v3 lines
         assert_eq!(seed_from_blocks_txt(&text).len(), 2);
-        match import_entries(&text).as_slice() {
+        let res = import_entries(&text);
+        assert_eq!(res.procs.len(), 1);
+        match res.entries.as_slice() {
             [Imported::User(u, intent), Imported::Seed(s, class)] => {
                 assert_eq!(*u, ip(1, 2, 3, 4));
                 assert!(intent.contains("ads.example.com"));
@@ -672,6 +592,10 @@ mod tests {
                 assert_eq!(*class, "Gcore (MS CDN)");
             }
             other => panic!("unexpected import shape: {other:?}"),
+        }
+        match res.procs.as_slice() {
+            [Imported::Proc(name, _)] => assert_eq!(*name, "bloat.exe"),
+            other => panic!("unexpected proc shape: {other:?}"),
         }
     }
 

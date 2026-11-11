@@ -7,6 +7,8 @@
 - **Phase 2:** silent healing — foreground+retry opens a 10-minute gate, no dialogs.
 - **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, `--stop`, and a **GUI app** (tray + activity window) for non-technical users.
 
+**ultrafast owns the blocked list.** AutoCommand's `blocks.txt` is imported **once** (read-only, never written, never consulted again) on the first run; from then on all appointments happen here: `--block-host`/`--block-ip` (trial-protected), the tray's *Block a site…* prompt, and `--block-proc <exe>` — the native process watchlist, where every address a watched process talks to becomes a governor target. A v3 `blocks-published.txt` is written next to the state on every change for observers (AutoCommand rendered observe-only); nothing ever reads it back. AutoCommand itself is untouched.
+
 **Two exes, one product:** `ultrafast.exe` is the main app — tray + activity window in one process; the engine and every mutation run as *self-spawned hidden children of the same binary*, so the exe is complete on its own. `ultrafast-cli.exe` is the console front-end with the same verbs. They share the canonical state file and advisory lock, so CLI commands take effect within one engine tick. Download the zip, extract, **double-click `ultrafast.exe`** — an unelevated launch re-spawns itself with the UAC prompt; if you decline, the app runs honestly unelevated (status says so, tray offers *Elevate now*).
 
 State, events and logs live in `%LOCALAPPDATA%\ultrafast\` — both binaries agree on that home regardless of launch directory. Logs rotate at 4 MiB so the always-appended streams stay bounded.

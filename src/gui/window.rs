@@ -747,32 +747,22 @@ fn refresh_status(hwnd: HWND) {
                     .and_then(|s| s["paused_until_unix"].as_u64())
                     .map(|u| u > now_unix())
                     .unwrap_or(false);
-                let last_good = st
+                // the native watchlist lives in ultrafast's own state now
+                // (the AutoCommand file is never read after migration)
+                let procs = st
                     .as_ref()
-                    .and_then(|s| s["last_good_sync_unix"].as_u64())
+                    .and_then(|s| s["proc_blocks"].as_object())
+                    .map(|o| o.len())
                     .unwrap_or(0);
                 if degraded {
                     "protection degraded - rules do not match the blocked set (recovering)"
                         .to_string()
                 } else if paused {
                     format!("PAUSED - {blocked} targets held, re-arms itself")
-                } else if now_unix().saturating_sub(last_good) > 120 {
-                    // engine alive but the list has not parsed in a while
-                    format!(
-                        "protecting - {blocked} targets (last good list: {}m old)",
-                        now_unix().saturating_sub(last_good) / 60
-                    )
+                } else if procs > 0 {
+                    format!("protecting - {blocked} targets (watching {procs} processes)")
                 } else {
-                    // the arithmetic explains itself: process blocks are
-                    // AutoCommand's own, never the governor's count
-                    let procs = std::fs::read_to_string(crate::commands::default_blocks_txt())
-                        .map(|t| crate::store::seed_proc_names(&t).len())
-                        .unwrap_or(0);
-                    if procs > 0 {
-                        format!("protecting - {blocked} ip targets ({procs} process blocks stay with AutoCommand)")
-                    } else {
-                        format!("protecting - {blocked} targets")
-                    }
+                    format!("protecting - {blocked} targets")
                 }
             }
             Err(_) => "starting...".into(),

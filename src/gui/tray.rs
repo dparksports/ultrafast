@@ -21,6 +21,7 @@ use super::wide;
 const TRAY_MSG: u32 = WM_USER + 1;
 const M_HEADER: usize = 0;
 const M_OPEN: usize = 1001;
+const M_BLOCKSITE: usize = 1006;
 const M_PAUSE: usize = 1002;
 const M_RESUME: usize = 1003;
 const M_ELEVATE: usize = 1004;
@@ -174,10 +175,11 @@ unsafe fn show_menu(hwnd: HWND) {
     } else {
         "ultrafast - NOT protecting"
     };
-    let items: [(usize, &str, MENU_ITEM_FLAGS); 7] = [
+    let items: [(usize, &str, MENU_ITEM_FLAGS); 8] = [
         (M_HEADER, header, grayed),
         (M_HEADER, "", MENU_ITEM_FLAGS(MF_SEPARATOR.0)),
         (M_OPEN, "Open activity", string),
+        (M_BLOCKSITE, "Block a site...", string),
         (M_PAUSE, "Pause protection for 1 hour", string),
         (M_RESUME, "Resume protection now", string),
         // the way back after a declined UAC prompt
@@ -207,6 +209,7 @@ unsafe fn show_menu(hwnd: HWND) {
     );
     match cmd.0 as usize {
         M_OPEN => super::show_app_window(),
+        M_BLOCKSITE => super::prompt::open(),
         M_PAUSE => {
             let state_arg = crate::paths::state_default().to_string_lossy().into_owned();
             let _ = super::spawn_self(&["--pause", "--for", "60", "--state", &state_arg]);

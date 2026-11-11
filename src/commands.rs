@@ -9,9 +9,11 @@
 //!
 //! Usage (ultrafast-cli, or ultrafast.exe from a terminal):
 //!   ultrafast-cli --shadow [--once]           # shadow loop (5 s) / one pass
-//!   ultrafast-cli --enforce --from-autocommand # enforce AutoCommand's blocked IPs
-//!   ultrafast-cli --enforce --from-autocommand --sweep
-//!                                             #   + adopt live svchost egress
+//!   ultrafast-cli --enforce                  # the engine (auto-migrates AutoCommand on first run)
+//!   ultrafast-cli --enforce --sweep           #   + adopt live svchost egress
+//!   ultrafast-cli --block-proc bloat.exe      # watch a process; its addresses become blocked
+//!   ultrafast-cli --unblock-proc bloat.exe    # stop watching (adopted targets stay blocked)
+//!   ultrafast-cli --import-autocommand        # re-import AutoCommand blocks.txt once (read-only)
 //!   ultrafast-cli --gate 1.2.3.4 --for 10     # temporary 10-minute allow
 //!   ultrafast-cli --reblock 1.2.3.4           # immediate re-block
 //!   ultrafast-cli --status                    # state + rule convergence view
@@ -95,6 +97,22 @@ pub fn dispatch(args: &[String]) {
     }
     if args.iter().any(|a| a == "--stop") {
         run_stop(args);
+        return;
+    }
+    if args.iter().any(|a| a == "--block-proc") {
+        if let Some(name) = flag_value(args, "--block-proc") {
+            run_block_proc(args, &name);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--unblock-proc") {
+        if let Some(name) = flag_value(args, "--unblock-proc") {
+            run_unblock_proc(args, &name);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--import-autocommand") {
+        run_import_autocommand(args);
         return;
     }
     if args.iter().any(|a| a == "--export") {
@@ -270,11 +288,29 @@ fn run_enforce(args: &[String]) {
         }
     };
 
-    // AutoCommand seeding is CONTINUOUS (see the tick loop): under
-    // --from-autocommand, blocks.txt is re-read every tick and the seeded
-    // set is reconciled - new blocks land, revoked ones leave, and user's
-    // own ultrafast blocks are never touched. There is no one-shot
-    // startup seed to duplicate here.
+    // One-time migration: ultrafast OWNS the blocked list now. On the
+    // first run (empty state), AutoCommand's blocks.txt is imported once
+    // - read-only, never written, never consulted again - and active proc
+    // records become the native watchlist. --from-autocommand forces a
+    // re-import even when state is non-empty (legacy compat).
+    if state.blocked.is_empty() || args.iter().any(|a| a == "--from-autocommand") {
+        let migrated = migrate_from_autocommand(&mut state, args);
+        if migrated > 0 {
+            out!("migration: {migrated} target(s) imported from AutoCommand (one-time; blocks.txt untouched)");
+            let _ = state.save(&path); // journal-ahead
+            publish(&state, &path);
+            write_cloud_backup(&state);
+            log_event(
+                args,
+                events::Event::BlockAdded {
+                    t: now(),
+                    ip: format!("{migrated} targets"),
+                    by: "migration".into(),
+                    note: " one-time import from AutoCommand".into(),
+                },
+            );
+        }
+    }
 
     // Sweep adoption is opt-in: live svchost egress minus carve-outs.
     if args.iter().any(|a| a == "--sweep") {
@@ -317,7 +353,6 @@ fn run_enforce(args: &[String]) {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(5);
     let no_heal = args.iter().any(|a| a == "--no-heal");
-    let sync_autocommand = args.iter().any(|a| a == "--from-autocommand");
     // TEST-ONLY (soak T11b): force one ip's rule-adds to "fail" so the
     // drift detector's degraded/recovered transitions can be proven live.
     let fault_ip: Option<IpAddr> = flag_value(args, "--fault-inject").and_then(|v| v.parse().ok());
@@ -357,133 +392,45 @@ fn run_enforce(args: &[String]) {
         let _tick_lock = store::StateLock::acquire(&lock_for(&path));
         state = State::load(&path);
 
-        // ── AutoCommand continuous sync ─────────────────────────────────
-        // blocks.txt is the user's blocklist; ultrafast follows it in both
-        // directions, every tick, under --from-autocommand. Ownership is
-        // respected: only SeedAutoCommand entries are added/removed by
-        // this; the user's own ultrafast blocks outrank the sync. Rules
-        // converge via the planner in this same tick.
-        if sync_autocommand {
-            let blocks_txt = flag_value(args, "--seed").unwrap_or_else(default_blocks_txt);
-            // unreadable this tick: no change, never mass-remove
-            if let Ok(text) = std::fs::read_to_string(&blocks_txt) {
-                let seeds = store::seed_from_blocks_txt(&text);
-                let has_seeded = state
-                    .blocked
-                    .values()
-                    .any(|e| matches!(e.origin, Origin::SeedAutoCommand));
-                if seeds.is_empty() && has_seeded {
-                    // torn/blank write while we hold seeded blocks:
-                    // never treat that as "revoke everything"
-                    errout!("autocommand sync skipped: no active ip records in {blocks_txt} (torn write?)");
-                } else {
-                    // first bulk seed would otherwise flood the activity
-                    // stream with hundreds of BlockAdded rows; state was
-                    // empty, nothing was "news" yet - console summary only
-                    let first_bulk_seed = state.blocked.is_empty();
-                    let rep = store::sync_seed(&mut state, &seeds, now());
-                    if !rep.added.is_empty() || !rep.removed.is_empty() {
-                        out!(
-                            "autocommand sync: +{} -{} target(s)",
-                            rep.added.len(),
-                            rep.removed.len()
-                        );
-                        let _ = state.save(&path); // journal-ahead
-                                                   // material change -> keep a last-good snapshot and
-                                                   // a cloud backup (synced folder) for reinstall days
-                        let _ =
-                            std::fs::write(paths::data_dir().join("blocks-last-good.txt"), &text);
-                        write_cloud_backup(&state);
-                        let added_for_events: &[IpAddr] =
-                            if first_bulk_seed { &[] } else { &rep.added };
-                        for ip in added_for_events {
-                            log_event(
-                                args,
-                                events::Event::BlockAdded {
-                                    t: now(),
-                                    ip: ip.to_string(),
-                                    by: "autocommand".into(),
-                                    note: format!(
-                                        " {}",
-                                        seeds
-                                            .iter()
-                                            .find(|s| &s.ip == ip)
-                                            .map(|s| s.class.clone())
-                                            .unwrap_or_default()
-                                    ),
-                                },
-                            );
-                        }
-                        for ip in &rep.removed {
-                            log_event(
-                                args,
-                                events::Event::BlockRemoved {
-                                    t: now(),
-                                    ip: ip.to_string(),
-                                    why: "unblocked in AutoCommand".into(),
-                                },
-                            );
-                        }
-                    }
-
-                    // heartbeat: the GUI labels staleness from this field,
-                    // so refresh it (at most once a minute) even when the
-                    // set did not change
-                    if state
-                        .last_good_sync_unix
-                        .is_none_or(|t| now().saturating_sub(t) > 60)
-                    {
-                        state.last_good_sync_unix = Some(now());
-                        let _ = state.save(&path);
-                    }
-
-                    // ── process intel: new addresses used by AutoCommand's
-                    // blocked PROCESS names become governor targets. The
-                    // proc blocks stay AutoCommand's own app-path rules;
-                    // this catches what slips past them (new path, removed
-                    // rule, reinstalled machine). Carve-outs respected.
-                    let proc_names = store::seed_proc_names(&text);
-                    if !proc_names.is_empty() {
-                        let mut adopted = 0u32;
-                        let mut exe_cache: HashMap<u32, String> = HashMap::new();
-                        for c in tcp::conns_all() {
-                            if state.blocked.contains_key(&c.remote) {
-                                continue;
-                            }
-                            if c.remote.is_loopback() || c.remote.is_unspecified() {
-                                continue;
-                            }
-                            if policy::carveout_for(
-                                c.remote,
-                                c.remote_port,
-                                &policy::seed_cdn_ranges(),
-                            )
-                            .is_some()
-                            {
-                                continue;
-                            }
-                            let name = exe_cache.entry(c.pid).or_insert_with(|| {
-                                win::exe_name_for_pid(c.pid).to_ascii_lowercase()
-                            });
-                            if proc_names.contains(name.as_str())
-                                && !state.blocked.contains_key(&c.remote)
-                            {
-                                state.blocked.entry(c.remote).or_insert(store::Entry {
-                                    origin: Origin::SeedAutoCommand,
-                                    since_unix: now(),
-                                    class: format!("autocommand-proc: {name}"),
-                                    trial_until_unix: None,
-                                });
-                                adopted += 1;
-                            }
-                        }
-                        if adopted > 0 {
-                            out!("proc intel: adopted {adopted} new target(s) from blocked processes");
-                            let _ = state.save(&path); // journal-ahead; rules follow via the planner
-                            write_cloud_backup(&state);
-                        }
-                    }
+        // ── process watchlist: ultrafast's own model ──────────────────────
+        // Every address a watched process ("--block-proc") is observed
+        // talking to becomes a governor target. Carve-outs respected;
+        // already-blocked targets skipped; provenance carries the name.
+        if !state.proc_blocks.is_empty() {
+            let mut adopted = 0u32;
+            let mut exe_cache: HashMap<u32, String> = HashMap::new();
+            for c in tcp::conns_all() {
+                if state.blocked.contains_key(&c.remote) {
+                    continue;
                 }
+                if c.remote.is_loopback() || c.remote.is_unspecified() {
+                    continue;
+                }
+                if policy::carveout_for(c.remote, c.remote_port, &policy::seed_cdn_ranges())
+                    .is_some()
+                {
+                    continue;
+                }
+                let name = exe_cache
+                    .entry(c.pid)
+                    .or_insert_with(|| win::exe_name_for_pid(c.pid).to_ascii_lowercase());
+                if state.proc_blocks.contains_key(name.as_str())
+                    && !state.blocked.contains_key(&c.remote)
+                {
+                    state.blocked.entry(c.remote).or_insert(store::Entry {
+                        origin: Origin::ProcWatch,
+                        since_unix: now(),
+                        class: format!("proc: {name}"),
+                        trial_until_unix: None,
+                    });
+                    adopted += 1;
+                }
+            }
+            if adopted > 0 {
+                out!("proc watchlist: adopted {adopted} new target(s)");
+                let _ = state.save(&path); // journal-ahead; rules follow via the planner
+                publish(&state, &path);
+                write_cloud_backup(&state);
             }
         }
 
@@ -1237,11 +1184,12 @@ fn run_restore(args: &[String]) {
             std::process::exit(2);
         }
     };
-    let entries = store::import_entries(&text);
-    if entries.is_empty() {
+    let imported = store::import_entries(&text);
+    if imported.entries.is_empty() && imported.procs.is_empty() {
         errout!("--restore: {} has no importable targets", src.display());
         std::process::exit(2);
     }
+    let entries = imported.entries;
     let path = state_path(args);
     let _lock = store::StateLock::acquire(&lock_for(&path));
     let mut state = load_state(&path);
@@ -1251,7 +1199,9 @@ fn run_restore(args: &[String]) {
     };
     let mut added = 0u32;
     for e in entries {
+        // procs were split out by import_entries; nothing lands here
         let (ip, entry) = match e {
+            store::Imported::Proc(..) => continue,
             store::Imported::User(ip, intent) => (
                 ip,
                 store::Entry {
@@ -1267,7 +1217,7 @@ fn run_restore(args: &[String]) {
             store::Imported::Seed(ip, class) => (
                 ip,
                 store::Entry {
-                    origin: Origin::SeedAutoCommand,
+                    origin: Origin::Migrated,
                     since_unix: now(),
                     class,
                     trial_until_unix: None,
@@ -1295,6 +1245,17 @@ fn run_restore(args: &[String]) {
         src.display(),
         state.blocked.len()
     );
+    // the watchlist rides along in exports; restore it too
+    for p in imported.procs {
+        if let store::Imported::Proc(name, note) = p {
+            state.proc_blocks.entry(name).or_insert(store::ProcWatch {
+                since_unix: now(),
+                note,
+            });
+        }
+    }
+    let _ = state.save(&path);
+    publish(&state, &path);
     log_event(
         args,
         events::Event::BlockAdded {
@@ -1304,4 +1265,165 @@ fn run_restore(args: &[String]) {
             note: format!(" from {}", src.display()),
         },
     );
+}
+
+/// One-time import from AutoCommand's blocks.txt (READ-ONLY: the file is
+/// never modified; ultrafast is the owner of the list from here on).
+/// Active ip records become Migrated entries carrying AutoCommand's class
+/// as provenance; active proc records become the native watchlist.
+/// Returns the number of NEW blocked targets (watchlist adds counted too).
+fn migrate_from_autocommand(state: &mut State, args: &[String]) -> usize {
+    let blocks_txt = flag_value(args, "--seed").unwrap_or_else(default_blocks_txt);
+    let Ok(text) = std::fs::read_to_string(&blocks_txt) else {
+        errout!("migration: {blocks_txt} unreadable - starting from state only");
+        return 0;
+    };
+    let mut added = 0usize;
+    for s in store::seed_from_blocks_txt(&text) {
+        if let std::collections::btree_map::Entry::Vacant(v) = state.blocked.entry(s.ip) {
+            v.insert(store::Entry {
+                origin: Origin::Migrated,
+                since_unix: now(),
+                class: s.class,
+                trial_until_unix: None,
+            });
+            added += 1;
+        }
+    }
+    for name in store::seed_proc_names(&text) {
+        if let std::collections::btree_map::Entry::Vacant(v) = state.proc_blocks.entry(name) {
+            v.insert(store::ProcWatch {
+                since_unix: now(),
+                note: "migrated from AutoCommand".into(),
+            });
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Publish the list for OBSERVERS (AutoCommand rendered observe-only):
+/// a v3 export written next to the state file on every material change,
+/// with a header marking it read-only. One-way; nothing ever reads it
+/// back (restore uses --export files or cloud backups).
+fn publish(state: &State, state_path: &std::path::Path) {
+    let Some(dir) = state_path.parent() else {
+        return;
+    };
+    let body = format!(
+        "# published by ultrafast at {} - READ-ONLY for observers; ultrafast owns this list\n{}",
+        isoish_pub(now()),
+        store::export_v3(state)
+    );
+    let _ = std::fs::write(dir.join("blocks-published.txt"), body);
+}
+
+/// Block every address a named process talks to (the watchlist model).
+fn run_block_proc(args: &[String], name: &str) {
+    if !fw::is_elevated() {
+        errout!("--block-proc needs an elevated shell.");
+        std::process::exit(2);
+    }
+    // normalize: image name only, lowercase (matches how the tick observes)
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        errout!("--block-proc needs a process name, e.g. bloatware.exe");
+        std::process::exit(2);
+    }
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
+    if state.proc_blocks.contains_key(&name) {
+        out!("{name} is already on the process watchlist - nothing to do");
+        return;
+    }
+    state.proc_blocks.insert(
+        name.clone(),
+        store::ProcWatch {
+            since_unix: now(),
+            note: flag_value(args, "--note").unwrap_or_default(),
+        },
+    );
+    let _ = state.save(&path);
+    publish(&state, &path);
+    write_cloud_backup(&state);
+    log_event(
+        args,
+        events::Event::BlockAdded {
+            t: now(),
+            ip: format!("process {name}"),
+            by: "you".into(),
+            note: " every address it talks to becomes blocked".into(),
+        },
+    );
+    out!(
+        "watching {name}: every address it is observed talking to becomes blocked within a tick \
+          (running engine required for adoption)"
+    );
+}
+
+/// Remove a process from the watchlist. Targets already adopted stay
+/// blocked (visible with 'proc: <name>' provenance) until unblocked
+/// individually - removal is deliberate, not a mass-unblock.
+fn run_unblock_proc(args: &[String], name: &str) {
+    if !fw::is_elevated() {
+        errout!("--unblock-proc needs an elevated shell.");
+        std::process::exit(2);
+    }
+    let name = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
+    if state.proc_blocks.remove(&name).is_some() {
+        let _ = state.save(&path);
+        publish(&state, &path);
+        write_cloud_backup(&state);
+        log_event(
+            args,
+            events::Event::BlockRemoved {
+                t: now(),
+                ip: format!("process {name}"),
+                why: "removed from the watchlist; adopted targets stay blocked".into(),
+            },
+        );
+        out!("{name} removed from the watchlist (already-adopted targets stay blocked)");
+    } else {
+        out!("{name} was not on the watchlist");
+    }
+}
+
+/// Explicit re-import of AutoCommand's list into live state (the same
+/// one-time migration the engine runs automatically on an empty state).
+fn run_import_autocommand(args: &[String]) {
+    if !fw::is_elevated() {
+        errout!("--import-autocommand needs an elevated shell.");
+        std::process::exit(2);
+    }
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let mut state = load_state(&path);
+    let migrated = migrate_from_autocommand(&mut state, args);
+    let _ = state.save(&path);
+    publish(&state, &path);
+    write_cloud_backup(&state);
+    out!(
+        "imported {migrated} new target(s) from AutoCommand ({} total)",
+        state.blocked.len()
+    );
+}
+
+/// Timestamp helper for the published list (re-export shape of the
+/// store-side formatter).
+fn isoish_pub(unix: u64) -> String {
+    store::export_timestamp(unix)
 }

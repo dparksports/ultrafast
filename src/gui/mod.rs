@@ -9,6 +9,7 @@
 //! Run elevated (right-click -> Run as administrator) so the engine child
 //! inherits the token.
 
+pub mod prompt;
 pub mod tray;
 pub mod window;
 
@@ -366,19 +367,14 @@ pub fn run() {
 
         // 1. Start the engine (hidden): this same binary, self-spawned.
         //    State and events are pinned to the canonical home explicitly
-        //    so engine, tray, window and CLI all share one bus.
+        //    so engine, tray, window and CLI all share one bus. The engine
+        //    self-migrates from AutoCommand on its first run (ultrafast
+        //    owns the blocked list; blocks.txt is never read again after).
         let state_arg = crate::paths::state_default().to_string_lossy().into_owned();
         let events_arg = crate::paths::events_default()
             .to_string_lossy()
             .into_owned();
-        let engine = spawn_self(&[
-            "--enforce",
-            "--from-autocommand",
-            "--state",
-            &state_arg,
-            "--events",
-            &events_arg,
-        ]);
+        let engine = spawn_self(&["--enforce", "--state", &state_arg, "--events", &events_arg]);
         let _ = ENGINE.set(Mutex::new(engine));
 
         let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);

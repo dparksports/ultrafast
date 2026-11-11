@@ -99,56 +99,29 @@ function Kill-Engine {
     Start-Sleep -Milliseconds 500
 }
 
-# -- T1: first sync -----------------------------------------------------------
+# -- T1: one-time migration from blocks.txt (fixture written first) ----------
 
 @((SeedLine $ip1), (SeedLine $ip2)) | Set-Content -Path $seedF
 $engine = Start-Engine
-if (Wait-For 15 { (HasRule $ip1) -and (HasRule $ip2) }) {
-    Pass "T1 first sync: $ip1 + $ip2 enforced"
+if ((Wait-For 15 { (HasRule $ip1) -and (HasRule $ip2) }) -and
+    (Test-Path (Join-Path $dir "blocks-published.txt"))) {
+    Pass "T1 migration: $ip1 + $ip2 enforced; list published for observers"
 } else {
-    Fail "T1 first sync" "rules for the two fixture IPs did not appear within 15 s"
+    Fail "T1 migration" "rules or blocks-published.txt missing"
 }
 
-# -- T2: sync adds -------------------------------------------------------------
-
-Add-Content -Path $seedF -Value (SeedLine $ip3)
-if ((Wait-For 10 { HasRule $ip3 }) -and (EventHas ('"' + $ip3 + '"'))) {
-    Pass "T2 sync add: $ip3 enforced + logged"
-} else {
-    Fail "T2 sync add" "$ip3 rule or event missing"
-}
-
-# -- T3: sync removes ----------------------------------------------------------
-
-@((SeedLine $ip1), (SeedLine $ip3)) | Set-Content -Path $seedF   # ip2 revoked
-if ((Wait-For 10 { -not (HasRule $ip2) }) -and (EventHas "unblocked in AutoCommand")) {
-    Pass "T3 sync remove: $ip2 released + logged"
-} else {
-    Fail "T3 sync remove" "$ip2 rule still present or event missing"
-}
-
-# -- T4: user blocks outrank the sync -----------------------------------------
+# -- T4: user block lands (CLI <-> engine) -----------------------------------------
 
 & $Cli --block-ip $ipUser --note soak --state $state --events $events | Out-Null
 if (-not (Wait-For 8 { HasRule $ipUser })) {
     Fail "T4 ownership" "user block $ipUser never enforced"
 } else {
-    Start-Sleep -Seconds 4   # several sync ticks; fixture never lists it
+    Start-Sleep -Seconds 4
     if (HasRule $ipUser) {
-        Pass "T4 ownership: user block survives syncs"
+        Pass "T4 user block: enforced and stable"
     } else {
-        Fail "T4 ownership" "sync revoked the user's own block"
+        Fail "T4 user block" "the user block did not hold"
     }
-}
-
-# -- T5: torn write never mass-removes ----------------------------------------
-
-Set-Content -Path $seedF -Value ""   # blank file
-Start-Sleep -Seconds 4
-if ((HasRule $ip1) -and (HasRule $ip3)) {
-    Pass "T5 torn write: blank blocks.txt removed nothing"
-} else {
-    Fail "T5 torn write" "a blank file revoked seeded blocks"
 }
 
 # -- T6: gate cycle --------------------------------------------------------------

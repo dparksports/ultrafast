@@ -889,6 +889,15 @@ fn run_unblock(args: &[String], ip: &str) {
 }
 
 fn run_pause(args: &[String], pause: bool) {
+    // Pause/unpause are protection-level mutations: an unelevated writer
+    // could otherwise disable the governor with a plain state write.
+    if !fw::is_elevated() {
+        errout!(
+            "--{} needs an elevated shell.",
+            if pause { "pause" } else { "unpause" }
+        );
+        std::process::exit(2);
+    }
     let path = state_path(args);
     let _lock = store::StateLock::acquire(&lock_for(&path));
     let mut state = load_state(&path);

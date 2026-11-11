@@ -112,7 +112,21 @@ cargo build --release   # ultrafast.exe (GUI: tray + window) + ultrafast-cli.exe
 cargo test              # policy core tests
 ```
 
-`ultrafast.exe` is the GUI app — tray shield + activity window in one process (closing the window hides it; the tray owns the lifetime). It runs the engine and every mutation by spawning *itself* hidden, so it never depends on a sibling exe. `ultrafast-cli.exe` is the console front-end. The release zip contains both plus this README.
+`ultrafast.exe` is the GUI app — tray shield + activity window in one process (closing the window hides it; the tray owns the lifetime). It runs the engine and every mutation by spawning *itself* hidden, so it never depends on a sibling exe. `ultrafast-cli.exe` is the console front-end. The release zip contains both plus this README and `soak.ps1`.
+
+## Testing
+
+**Unelevated checks** (any shell, safe): `ultrafast-cli --status`, `--recent`, and `--shadow --once` exercise the read paths; mutation verbs (`--stop`, `--gate`, `--block-ip`) refuse with one plain-English line and exit 2 — that refusal is itself the test.
+
+**The elevated soak** (`soak.ps1`, in the zip and the repo) is the live end-to-end pass against scratch fixtures: a synthetic `blocks.txt` and a throwaway state file drive the *real* engine via the `--state`/`--events`/`--seed` flags, so your real state and rules are never touched — it even refuses to start if real `UF-BLOCK` rules are already registered. From an admin PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File soak.ps1
+```
+
+It asserts, with PASS/FAIL per line and a failure-count exit code: first sync and rule creation · sync add · sync remove · user blocks outranking the sync · blank/torn blocks.txt removing nothing · the gate cycle (lift → expire → re-block) · a blocked attempt landing in the activity stream (with a raw SYN probe; auto-gate firing or not is reported as info, by design) · pause/unpause landing within one engine tick · crash reconcile with orphan-rule adoption · `--stop` lifting every rule while keeping the blocked set logged. Artifacts stay in `%TEMP%\ultrafast-soak`.
+
+What only a human can check: the UAC accept/decline flows, toasts, the foreground healer (block a site, browse to it), and per-monitor DPI moves.
 
 ## License
 

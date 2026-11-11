@@ -24,8 +24,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow, ShowWindow,
-    TranslateMessage, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    DispatchMessageW, GetMessageW, MessageBoxW, PostMessageW, PostQuitMessage, SetForegroundWindow,
+    ShowWindow, TranslateMessage, MB_ICONINFORMATION, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 pub(crate) const WM_NEW_EVENTS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
@@ -358,6 +358,12 @@ pub fn run() {
         // come BEFORE the engine spawn or a second GUI would still spawn a
         // second enforcer.
         if already_running(w!("Local\\ultrafast-gui")) {
+            // Never silent: a second launch that just vanishes reads as
+            // "ultrafast is broken". Say where the running one lives.
+            let text = HSTRING::from(
+                "ultrafast is already running - look for the green shield in your tray (right-click it for the menu).\n\nTo run a new copy (e.g. after an update): stop the current one first - tray -> Stop ultrafast - then launch again.",
+            );
+            let _ = MessageBoxW(None, &text, w!("ultrafast"), MB_ICONINFORMATION);
             return;
         }
 

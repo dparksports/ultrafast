@@ -10,6 +10,13 @@
 
 use std::path::PathBuf;
 
+/// Local version history of the blocked list: one v3 snapshot per
+/// material change (append-only, pruned to the newest 100). Jumping to a
+/// version never deletes newer ones - history is a ladder, not a line.
+pub fn versions_dir() -> PathBuf {
+    data_dir().join("versions")
+}
+
 pub fn data_dir() -> PathBuf {
     data_dir_with_base(std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
 }

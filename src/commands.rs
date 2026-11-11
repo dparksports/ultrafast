@@ -115,6 +115,26 @@ pub fn dispatch(args: &[String]) {
         run_import_autocommand(args);
         return;
     }
+    if args.iter().any(|a| a == "--list") {
+        run_list(args);
+        return;
+    }
+    if args.iter().any(|a| a == "--versions") {
+        run_versions();
+        return;
+    }
+    if args.iter().any(|a| a == "--show") {
+        if let Some(id) = flag_value(args, "--show") {
+            run_show(&id);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--use-version") {
+        if let Some(id) = flag_value(args, "--use-version") {
+            run_use_version(args, &id);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--export") {
         if let Some(file) = flag_value(args, "--export") {
             run_export(args, &file);
@@ -1305,7 +1325,9 @@ fn migrate_from_autocommand(state: &mut State, args: &[String]) -> usize {
 /// Publish the list for OBSERVERS (AutoCommand rendered observe-only):
 /// a v3 export written next to the state file on every material change,
 /// with a header marking it read-only. One-way; nothing ever reads it
-/// back (restore uses --export files or cloud backups).
+/// back (restore uses --export files or cloud backups). Every publish
+/// also snapshots an immutable VERSION (append-only, newest 100 kept) so
+/// the user can read and jump to any previous list.
 fn publish(state: &State, state_path: &std::path::Path) {
     let Some(dir) = state_path.parent() else {
         return;
@@ -1316,6 +1338,48 @@ fn publish(state: &State, state_path: &std::path::Path) {
         store::export_v3(state)
     );
     let _ = std::fs::write(dir.join("blocks-published.txt"), body);
+
+    // version history: append only when the set actually changed
+    let vdir = paths::versions_dir();
+    if std::fs::create_dir_all(&vdir).is_err() {
+        return;
+    }
+    let list = store::export_v3(state);
+    let versions = version_index();
+    if let Some((_, newest)) = versions.last() {
+        if let Ok(prev) = std::fs::read_to_string(newest) {
+            if prev == list {
+                return; // identical set: not a new version
+            }
+        }
+    }
+    let _ = std::fs::write(vdir.join(format!("v-{}.txt", now())), &list);
+    if versions.len() >= 100 {
+        for (_, p) in &versions[..versions.len() + 1 - 100] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// All versions, oldest first: (unix id, path).
+fn version_index() -> Vec<(u64, std::path::PathBuf)> {
+    let mut out: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(paths::versions_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let id = name
+                        .strip_prefix("v-")?
+                        .strip_suffix(".txt")?
+                        .parse::<u64>()
+                        .ok()?;
+                    Some((id, e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
 }
 
 /// Block every address a named process talks to (the watchlist model).
@@ -1426,4 +1490,217 @@ fn run_import_autocommand(args: &[String]) {
 /// store-side formatter).
 fn isoish_pub(unix: u64) -> String {
     store::export_timestamp(unix)
+}
+
+/// Read the current blocked list (unelevated OK - read-only): one line
+/// per target with origin/provenance, plus the process watchlist.
+fn run_list(args: &[String]) {
+    let state = load_state(&state_path(args));
+    if state.blocked.is_empty() && state.proc_blocks.is_empty() {
+        out!("the blocked list is empty");
+        return;
+    }
+    out!("blocked list - {} target(s):", state.blocked.len());
+    let trial = |e: &store::Entry| {
+        e.trial_until_unix
+            .map(|t| if t > now() { " (trial)" } else { "" })
+            .unwrap_or("")
+    };
+    let gated = |ip: &IpAddr| {
+        if let Some(until) = state.gates.get(ip) {
+            if *until > now() {
+                return " [pass open]";
+            }
+        }
+        ""
+    };
+    for (ip, e) in &state.blocked {
+        match &e.origin {
+            Origin::User { intent, note } => out!(
+                "  {ip}  you ({intent}{comma}{note}){t}{g}",
+                comma = if note.is_empty() { "" } else { ", " },
+                t = trial(e),
+                g = gated(ip)
+            ),
+            _ => out!("  {ip}  {}{t}{g}", e.class, t = trial(e), g = gated(ip)),
+        }
+    }
+    if !state.proc_blocks.is_empty() {
+        out!("process watchlist - {} entr(ies):", state.proc_blocks.len());
+        for (name, w) in &state.proc_blocks {
+            out!("  {name}  {}", w.note);
+        }
+    }
+}
+
+/// List every stored version of the blocked list (unelevated OK).
+fn run_versions() {
+    let vs = version_index();
+    if vs.is_empty() {
+        out!("no versions stored yet (they accumulate as the list changes)");
+        return;
+    }
+    out!(
+        "{} version(s), newest last ('--show <id>' reads one, '--use-version <id>' arms it):",
+        vs.len()
+    );
+    for (id, p) in vs {
+        let count = std::fs::read_to_string(&p)
+            .map(|t| t.lines().filter(|l| l.starts_with("v3|")).count())
+            .unwrap_or(0);
+        out!("  {id}  {count} entries  ({})", p.display());
+    }
+}
+
+/// Read one stored version (unelevated OK).
+fn run_show(id: &str) {
+    let vs = version_index();
+    let found = id
+        .parse::<u64>()
+        .ok()
+        .and_then(|want| vs.iter().find(|(v, _)| *v == want).cloned())
+        .or_else(|| {
+            if id.eq_ignore_ascii_case("latest") {
+                vs.last().cloned()
+            } else {
+                None
+            }
+        });
+    let Some((vid, path)) = found else {
+        errout!("no version '{id}' - see --versions");
+        std::process::exit(2);
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            out!("version {vid} ({}):", path.display());
+            for line in t.lines().filter(|l| l.starts_with("v3|")) {
+                out!("  {line}");
+            }
+        }
+        Err(e) => {
+            errout!("cannot read version {vid}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Arm a previous version of the blocked list for the CURRENT session:
+/// state's set + watchlist become that version's, gates/heal history for
+/// targets that no longer exist are dropped, rules converge immediately
+/// (and a running engine within a tick). The jump itself is snapshotted
+/// as a NEW version - history is append-only; newer versions stay
+/// reachable ('--use-version latest' comes back).
+fn run_use_version(args: &[String], id: &str) {
+    if !fw::is_elevated() {
+        errout!("--use-version needs an elevated shell.");
+        std::process::exit(2);
+    }
+    let vs = version_index();
+    let found = id
+        .parse::<u64>()
+        .ok()
+        .and_then(|want| vs.iter().find(|(v, _)| *v == want).cloned())
+        .or_else(|| {
+            if id.eq_ignore_ascii_case("latest") {
+                vs.last().cloned()
+            } else {
+                None
+            }
+        });
+    let Some((vid, path)) = found else {
+        errout!("no version '{id}' - see --versions");
+        std::process::exit(2);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            errout!("cannot read version {vid}: {e}");
+            std::process::exit(2);
+        }
+    };
+    let imported = store::import_entries(&text);
+    let spath = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&spath));
+    let mut state = load_state(&spath);
+
+    let before: std::collections::BTreeSet<IpAddr> = state.blocked.keys().copied().collect();
+    // swap the set; user intent survives via the "user:" class round-trip
+    state.blocked.clear();
+    for e in &imported.entries {
+        match e {
+            store::Imported::User(ip, intent) => {
+                state.blocked.insert(
+                    *ip,
+                    store::Entry {
+                        origin: Origin::User {
+                            intent: intent.clone(),
+                            note: String::new(),
+                        },
+                        since_unix: now(),
+                        class: "user".into(),
+                        trial_until_unix: None,
+                    },
+                );
+            }
+            store::Imported::Seed(ip, class) => {
+                state.blocked.insert(
+                    *ip,
+                    store::Entry {
+                        origin: Origin::Migrated,
+                        since_unix: now(),
+                        class: class.clone(),
+                        trial_until_unix: None,
+                    },
+                );
+            }
+            store::Imported::Proc(..) => {}
+        }
+    }
+    for p in &imported.procs {
+        if let store::Imported::Proc(name, note) = p {
+            state
+                .proc_blocks
+                .entry(name.clone())
+                .or_insert(store::ProcWatch {
+                    since_unix: now(),
+                    note: note.clone(),
+                });
+        }
+    }
+    // drop gates/heal history for targets that no longer exist
+    state.gates.retain(|ip, _| state.blocked.contains_key(ip));
+    state
+        .heal_history
+        .retain(|ip, _| state.blocked.contains_key(ip));
+    let after: std::collections::BTreeSet<IpAddr> = state.blocked.keys().copied().collect();
+    let removed = before.difference(&after).count();
+    let added = after.difference(&before).count();
+    let _ = state.save(&spath); // journal-ahead
+    publish(&state, &spath); // the jump itself becomes the newest version
+
+    // converge rules standalone (a running engine would within a tick)
+    if let Ok(mut fw) = fw::ComFirewall::new() {
+        let present: HashSet<String> = fw.list_uf_rules().unwrap_or_default().into_iter().collect();
+        for ip in state.blocked.keys() {
+            if !present.contains(&fw::rule_name_for(&ip.to_string())) {
+                let _ = fw.add_block_rule(&ip.to_string());
+            }
+        }
+        for ip in before.difference(&after) {
+            let _ = fw.remove_block_rule(&ip.to_string());
+        }
+    }
+    log_event(
+        args,
+        events::Event::BlockAdded {
+            t: now(),
+            ip: format!("version {vid}"),
+            by: "version jump".into(),
+            note: format!(" (+{added} -{removed})"),
+        },
+    );
+    out!(
+        "armed version {vid}: +{added} new, -{removed} removed ({} targets now); history kept - '--use-version latest' returns to the newest",
+        state.blocked.len()
+    );
 }

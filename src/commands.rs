@@ -124,6 +124,10 @@ pub fn dispatch(args: &[String]) {
         run_simulate(args);
         return;
     }
+    if args.iter().any(|a| a == "--update") {
+        run_update(args);
+        return;
+    }
     if args.iter().any(|a| a == "--list") {
         run_list(args);
         return;
@@ -1889,4 +1893,144 @@ fn run_simulate(args: &[String]) {
 
 fn state_watches(path: &std::path::Path, name: &str) -> bool {
     load_state(path).proc_blocks.contains_key(name)
+}
+
+/// In-app update (tray: Check for updates): download the latest GitHub
+/// release with Windows' built-in curl.exe (zero new dependencies),
+/// extract with Expand-Archive, swap this exe using the rename-while-
+/// running trick, and relaunch the new one via --takeover (which kills
+/// this old instance itself - elevated, no Task Manager, no lock
+/// errors). Exit codes: 0 = updated & restarting, 3 = already latest,
+/// 2 = error (details on stderr / the engine log).
+fn run_update(_args: &[String]) {
+    let stage = crate::paths::data_dir().join("update-staging");
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::create_dir_all(&stage);
+    let fetch = |url: &str, out: &std::path::Path| -> bool {
+        std::process::Command::new("curl.exe")
+            .args(["-sSL", "-o"])
+            .arg(out)
+            .arg(url)
+            .creation_flags_hidden()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let meta = stage.join("release.json");
+    if !fetch(
+        "https://api.github.com/repos/dparksports/ultrafast/releases/latest",
+        &meta,
+    ) {
+        errout!("update: cannot reach github (curl.exe failed or offline)");
+        std::process::exit(2);
+    }
+    let Ok(text) = std::fs::read_to_string(&meta) else {
+        errout!("update: release metadata unreadable");
+        std::process::exit(2);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        errout!("update: release metadata unparseable");
+        std::process::exit(2);
+    };
+    let tag = json["tag_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start_matches('v');
+    if tag == crate::VERSION {
+        out!("already up to date ({})", crate::VERSION);
+        std::process::exit(3);
+    }
+    let Some(asset) = json["assets"][0]["browser_download_url"].as_str() else {
+        errout!("update: latest release has no downloadable asset");
+        std::process::exit(2);
+    };
+    let zip = stage.join("ultrafast.zip");
+    if !fetch(asset, &zip) {
+        errout!("update: download failed ({asset})");
+        std::process::exit(2);
+    }
+    let ps = format!(
+        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+        zip.display(),
+        stage.display()
+    );
+    if !std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags_hidden()
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        errout!("update: extraction failed");
+        std::process::exit(2);
+    }
+    // find the new ultrafast.exe anywhere in the staging tree
+    let mut new_exe: Option<std::path::PathBuf> = None;
+    if let Ok(rd) = std::fs::read_dir(&stage) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                let cand = p.join("ultrafast.exe");
+                if cand.exists() {
+                    new_exe = Some(cand);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(new_exe) = new_exe else {
+        errout!("update: extracted archive has no ultrafast.exe");
+        std::process::exit(2);
+    };
+    let cur = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ultrafast.exe"));
+    let Some(dir) = cur.parent().map(|p| p.to_path_buf()) else {
+        std::process::exit(2);
+    };
+    // rename-while-running: the old exe keeps executing under its new name
+    let _ = std::fs::remove_file(dir.join("ultrafast.old.exe"));
+    if std::fs::rename(&cur, dir.join("ultrafast.old.exe")).is_err() {
+        errout!("update: cannot move the running exe aside (permissions?)");
+        std::process::exit(2);
+    }
+    for name in ["ultrafast.exe", "ultrafast-cli.exe"] {
+        let src = new_exe.parent().unwrap().join(name);
+        if src.exists() {
+            let _ = std::fs::copy(&src, dir.join(name));
+        }
+    }
+    // relaunch the new build elevated with --takeover: it will kill this
+    // old instance itself (kill-then-adopt, no protection gap)
+    let ok = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Start-Process '{}' -ArgumentList '--takeover' -Verb RunAs",
+                dir.join("ultrafast.exe").display()
+            ),
+        ])
+        .creation_flags_hidden()
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        errout!(
+            "update installed but the restart was declined - launch ultrafast.exe and choose YES"
+        );
+        std::process::exit(0); // files ARE updated; restart is manual-choice
+    }
+    out!("updated {tag}: new instance starting (it replaces this one automatically)");
+    std::process::exit(0);
+}
+
+trait HiddenStatus {
+    fn creation_flags_hidden(&mut self) -> &mut Self;
+}
+impl HiddenStatus for std::process::Command {
+    fn creation_flags_hidden(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        self.creation_flags(CREATE_NO_WINDOW);
+        self
+    }
 }

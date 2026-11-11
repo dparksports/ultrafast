@@ -17,6 +17,13 @@ pub fn versions_dir() -> PathBuf {
     data_dir().join("versions")
 }
 
+/// The diagnostic log: engine stdout+stderr (self-spawned children are
+/// hidden, so this file is the ONLY place their errors surface) plus
+/// instance-lifecycle forensics (takeover kills, mutex waits).
+pub fn engine_log() -> PathBuf {
+    data_dir().join("ultrafast-engine.log")
+}
+
 pub fn data_dir() -> PathBuf {
     data_dir_with_base(std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
 }

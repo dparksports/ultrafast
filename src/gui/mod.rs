@@ -64,19 +64,55 @@ pub fn show_app_window() {
 
 // ── self-spawn ─────────────────────────────────────────────────────────────
 
-/// Spawn this binary again with `args`, hidden, output discarded. This is
-/// how the GUI runs the engine and every mutation verb - the child is the
-/// same exe, routed by commands::dispatch.
+/// One timestamped line in the diagnostic log - the only trace of
+/// instance lifecycle events (takeover kills, mutex waits) and, via the
+/// redirect below, of every self-spawned child's output.
+pub fn log_line(msg: &str) {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = crate::paths::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::paths::engine_log())
+    {
+        let _ = writeln!(f, "[unix:{ts}] {msg}");
+    }
+}
+
+/// Append-mode handle on the diagnostic log for child redirection.
+fn log_sink() -> Option<std::fs::File> {
+    let dir = crate::paths::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::paths::engine_log())
+        .ok()
+}
+
+/// Spawn this binary again with `args`, hidden. This is how the GUI runs
+/// the engine and every mutation verb - the child is the same exe, routed
+/// by commands::dispatch. Children are hidden, so their stdout/stderr
+/// would vanish; park both in the diagnostic log instead - the only
+/// place an engine error (rule failures, migration notes) is traceable.
 pub fn spawn_self(args: &[&str]) -> Option<Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().ok()?;
+    let out = log_sink();
+    let err = log_sink();
+    log_line(&format!("spawn: {}", args.join(" ")));
     Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out.map(Stdio::from).unwrap_or(Stdio::null()))
+        .stderr(err.map(Stdio::from).unwrap_or(Stdio::null()))
         .spawn()
         .ok()
 }
@@ -88,12 +124,15 @@ pub fn spawn_self_wait(args: &[&str]) -> std::io::Result<std::process::ExitStatu
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().map_err(std::io::Error::other)?;
+    let out = log_sink();
+    let err = log_sink();
+    log_line(&format!("spawn-wait: {}", args.join(" ")));
     Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out.map(Stdio::from).unwrap_or(Stdio::null()))
+        .stderr(err.map(Stdio::from).unwrap_or(Stdio::null()))
         .status()
 }
 
@@ -374,8 +413,10 @@ fn kill_other_instances() {
     };
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
     let me = std::process::id();
+    log_line("takeover: scanning for other ultrafast processes");
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            log_line("takeover: process snapshot FAILED");
             return;
         };
         let mut pe: PROCESSENTRY32W = std::mem::zeroed();
@@ -385,9 +426,26 @@ fn kill_other_instances() {
             let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
             let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
             if name == "ultrafast.exe" && pe.th32ProcessID != me {
-                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pe.th32ProcessID) {
-                    let _ = TerminateProcess(h, 1);
-                    let _ = CloseHandle(h);
+                let pid = pe.th32ProcessID;
+                match OpenProcess(PROCESS_TERMINATE, false, pid) {
+                    Ok(h) => {
+                        let verdict = match TerminateProcess(h, 1) {
+                            Ok(()) => "OK".to_string(),
+                            Err(e) => {
+                                log_line(&format!("takeover: pid {pid} TERMINATE FAILED ({e})"));
+                                "FAILED".to_string()
+                            }
+                        };
+                        log_line(&format!("takeover: pid {pid} opened, terminate {verdict}"));
+                        let _ = CloseHandle(h);
+                    }
+                    Err(e) => {
+                        // Access denied etc. - the single most useful line
+                        // when a takeover "could not stop" the instance.
+                        log_line(&format!(
+                            "takeover: pid {pid} OPEN DENIED ({e}) - is it running as another admin?"
+                        ));
+                    }
                 }
             }
             ok = Process32NextW(snap, &mut pe).is_ok();
@@ -442,15 +500,18 @@ pub fn run() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while already_running(w!("Local\\ultrafast-gui")) {
                 if std::time::Instant::now() >= deadline {
-                    let text = HSTRING::from(
-                        "Could not stop the other ultrafast instance (it may be protected). \
-                         Use its tray menu -> Stop ultrafast, then launch again.",
-                    );
+                    log_line("takeover: TIMEOUT - mutex still held after kills");
+                    let text = HSTRING::from(&format!(
+                        "Could not stop the other ultrafast instance.\n\
+                         Full trace: {}",
+                        crate::paths::engine_log().display()
+                    ));
                     let _ = MessageBoxW(None, &text, w!("ultrafast"), MB_ICONERROR);
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
+            log_line("takeover: old instance gone - proceeding");
         }
 
         // COM for the toasts on the UI thread.

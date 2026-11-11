@@ -25,10 +25,11 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    GetScrollInfo, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow,
-    TranslateMessage, SCROLLBAR_CONSTANTS, SCROLLINFO, SIF_ALL, SW_SHOW, WHEEL_DELTA, WM_APP,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    GetScrollInfo, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, SCROLLBAR_CONSTANTS, SCROLLINFO, SIF_ALL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 #[path = "../events.rs"]
@@ -136,6 +137,19 @@ fn make_font(dpi: u32, pt: i32, weight: i32, face: PCWSTR) -> HFONT {
             0, 0, 5, /*CLEARTYPE*/
             0, face,
         )
+    }
+}
+
+/// The full font set for one DPI; rebuilt on WM_DPICHANGED (the old set is
+/// deleted after the swap).
+fn make_fonts(dpi: u32) -> Fonts {
+    Fonts {
+        title: make_font(dpi, 18, 600, w!("Segoe UI Variable Display")),
+        section: make_font(dpi, 11, 600, w!("Segoe UI Variable Text")),
+        body: make_font(dpi, 15, 400, w!("Segoe UI Variable Text")),
+        body_2: make_font(dpi, 13, 400, w!("Segoe UI Variable Text")),
+        mono: make_font(dpi, 12, 400, w!("Cascadia Mono")),
+        pill: make_font(dpi, 13, 600, w!("Segoe UI Variable Text")),
     }
 }
 
@@ -264,11 +278,14 @@ fn at_bottom(ui: &Ui) -> bool {
 
 fn update_scrollbar(ui: &Ui) {
     unsafe {
+        // nMax includes the header offset: scroll positions are
+        // document-space and the track range must reach the same maximum
+        // clamp_scroll allows, or the thumb can never sit at true bottom.
         let si = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
             fMask: SIF_ALL,
             nMin: 0,
-            nMax: ui.total_h,
+            nMax: ui.total_h + HEADER_H * ui.scale / 100,
             nPage: ui.client_h.max(1) as u32,
             nPos: ui.scroll_y,
             nTrackPos: 0,
@@ -667,20 +684,26 @@ fn on_click(hwnd: HWND, pt: POINT) {
         let Some(ui) = guard.as_ref() else {
             return None;
         };
-        // pause pill: approximate rect check via same formula with est width
-        let s = ui.scale;
-        let est = 110 * s / 100; // "Pause 1 hour" measured at init; est ok for hit
-        let prc = pause_rect(ui, est);
+        // Chrome pills are hit-tested with the SAME measured widths the
+        // painter uses (same DC, same font), so the clickable rect and the
+        // painted rect can never drift apart.
+        let (prc, nrc) = unsafe {
+            let hdc = GetDC(ui.hwnd);
+            let plw = measure(hdc, &ui.fonts.pill, "Pause 1 hour");
+            let prc = pause_rect(ui, plw);
+            let nrc = (ui.pending_new > 0).then(|| {
+                let label = format!("{} new \u{2193}", ui.pending_new);
+                pill_rect(ui, measure(hdc, &ui.fonts.pill, &label))
+            });
+            ReleaseDC(ui.hwnd, hdc);
+            (prc, nrc)
+        };
         if in_rect(&prc, &pt) {
             return Some(None);
         }
-        if ui.pending_new > 0 {
-            let est2 = 60 * s / 100 + (ui.pending_new as i32) * 8 * s / 100;
-            let nrc = pill_rect(ui, est2);
-            if in_rect(&nrc, &pt) {
-                // handled by caller via pending flag sentinel
-                return Some(None);
-            }
+        if nrc.is_some_and(|rc| in_rect(&rc, &pt)) {
+            // handled by caller via the pending flag sentinel
+            return Some(None);
         }
         hit_button(ui, pt).map(|(i, b)| Some(ui.layout[i].buttons[b].1.clone()))
     });
@@ -867,21 +890,77 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            // Only the scrolling keys are ours; everything else goes to
+            // DefWindowProc so system shortcuts keep working.
             let key = (wp.0 & 0xFF) as i32;
-            if key == 40 || key == 38 {
-                // VK_DOWN / VK_UP
-                let d = if key == 40 { ROW_H } else { -ROW_H };
-                UI.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(ui) = guard.as_mut() {
-                            ui.scroll_y += d * ui.scale / 100;
-                            clamp_scroll(ui);
-                            update_scrollbar(ui);
+            let page = ui_page_h();
+            let step = match key {
+                38 => -ROW_H,   // VK_UP
+                40 => ROW_H,    // VK_DOWN
+                33 => -page,    // VK_PRIOR (PageUp)
+                34 => page,     // VK_NEXT (PageDown)
+                36 => i32::MIN, // VK_HOME -> top
+                35 => i32::MAX, // VK_END -> bottom (caught up)
+                _ => 0,
+            };
+            if step == 0 {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            UI.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ui) = guard.as_mut() {
+                        ui.scroll_y = if step == i32::MIN {
+                            0
+                        } else {
+                            ui.scroll_y.saturating_add(step)
+                        };
+                        clamp_scroll(ui);
+                        update_scrollbar(ui);
+                        if at_bottom(ui) {
+                            ui.pending_new = 0; // caught up - resume following
                         }
                     }
-                });
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Per-monitor DPI change (monitor switch, settings change):
+            // rebuild every DPI-derived resource (scale + fonts) and adopt
+            // the system's suggested window rect.
+            let dpi_x = (wp.0 & 0xFFFF) as u32;
+            let suggested = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let dpi = dpi_x.max(96);
+            UI.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ui) = guard.as_mut() {
+                        ui.scale = (dpi * 100 / 96) as i32;
+                        let old = std::mem::replace(&mut ui.fonts, make_fonts(dpi));
+                        for f in [
+                            old.title,
+                            old.section,
+                            old.body,
+                            old.body_2,
+                            old.mono,
+                            old.pill,
+                        ] {
+                            let _ = DeleteObject(f);
+                        }
+                        relayout(ui);
+                    }
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, true);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -943,18 +1022,37 @@ fn ui_page_h() -> i32 {
 struct SendHwnd(HWND);
 unsafe impl Send for SendHwnd {}
 fn watch_events(h: SendHwnd) {
-    let path = exe_dir().join("ultrafast-events.jsonl");
+    // The canonical stream the engine writes - not a guess from this
+    // process's directory.
+    let path = paths::events_default();
+    let boot = now_unix();
     let mut offset: usize = 0;
+    let mut first = true;
     loop {
         if let Ok(mut f) = std::fs::File::open(&path) {
             let mut text = String::new();
             if f.read_to_string(&mut text).is_ok() {
                 if text.len() >= offset {
-                    let n = text[offset..]
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .count();
+                    let fresh = &text[offset..];
+                    // The startup window was already rendered by
+                    // refresh_events; the first read establishes the tail
+                    // position and reports only events from THIS session,
+                    // so history never inflates the "N new" pill.
+                    let n = if first {
+                        fresh
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .filter(|l| {
+                                serde_json::from_str::<events::Event>(l)
+                                    .map(|e| e.t() >= boot)
+                                    .unwrap_or(false)
+                            })
+                            .count()
+                    } else {
+                        fresh.lines().filter(|l| !l.trim().is_empty()).count()
+                    };
                     offset = text.len();
+                    first = false;
                     if n > 0 {
                         let _ = unsafe { PostMessageW(h.0, WM_NEW_EVENTS, WPARAM(n), LPARAM(0)) };
                     }
@@ -1049,14 +1147,7 @@ fn main() {
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = (dpi * 100 / 96) as i32;
-        let fonts = Fonts {
-            title: make_font(dpi, 18, 600, w!("Segoe UI Variable Display")),
-            section: make_font(dpi, 11, 600, w!("Segoe UI Variable Text")),
-            body: make_font(dpi, 15, 400, w!("Segoe UI Variable Text")),
-            body_2: make_font(dpi, 13, 400, w!("Segoe UI Variable Text")),
-            mono: make_font(dpi, 12, 400, w!("Cascadia Mono")),
-            pill: make_font(dpi, 13, 600, w!("Segoe UI Variable Text")),
-        };
+        let fonts = make_fonts(dpi);
 
         UI.with(|cell| {
             *cell.borrow_mut() = Some(Ui {

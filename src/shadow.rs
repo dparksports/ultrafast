@@ -43,6 +43,7 @@ pub fn now() -> String {
 }
 
 pub fn append_snapshot(path: &Path, line: &SnapshotLine) -> std::io::Result<()> {
+    crate::events::rotate_if_huge(path);
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     serde_json::to_writer(&mut f, line)?;
     writeln!(f)
@@ -64,6 +65,7 @@ pub fn append_decision(path: &Path, d: &Decision) -> std::io::Result<()> {
         pid: d.pid,
         reason,
     };
+    crate::events::rotate_if_huge(path);
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     serde_json::to_writer(&mut f, &line)?;
     writeln!(f)

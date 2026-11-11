@@ -60,6 +60,14 @@ pub enum Event {
     Unpaused {
         t: u64,
     },
+    /// Protection fully stopped: engine terminated and UF rules lifted
+    /// (`--stop`, or the tray's Stop). The blocked set survives; protection
+    /// resumes when the engine next starts. Always logged so a protection
+    /// gap carries its reason for later inspection.
+    Stopped {
+        t: u64,
+        why: String,
+    },
     /// A crashed run's orphan rule was adopted (kept blocked).
     Adopted {
         t: u64,
@@ -78,6 +86,7 @@ impl Event {
             | Event::TrialDemoted { t, .. }
             | Event::Paused { t, .. }
             | Event::Unpaused { t }
+            | Event::Stopped { t, .. }
             | Event::Adopted { t, .. } => *t,
         }
     }
@@ -85,12 +94,36 @@ impl Event {
 
 pub fn append(path: &Path, event: &Event) -> std::io::Result<()> {
     use std::io::Write;
+    rotate_if_huge_with(path, EVENTS_ROTATE_CAP);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
     serde_json::to_writer(&mut f, event)?;
     writeln!(f)
+}
+
+/// Append-only streams must not grow without bound: every reader (tray,
+/// app, --recent) re-reads the whole file. At the cap, the current file
+/// becomes the single `.1` generation (replacing any older one) and a
+/// fresh file starts. Readers already tolerate the shrink as truncation.
+pub const EVENTS_ROTATE_CAP: u64 = 4 * 1024 * 1024;
+
+pub fn rotate_if_huge(path: &Path) {
+    rotate_if_huge_with(path, EVENTS_ROTATE_CAP);
+}
+
+fn rotate_if_huge_with(path: &Path, cap: u64) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if md.len() < cap {
+        return;
+    }
+    let mut gen = path.as_os_str().to_os_string();
+    gen.push(".1");
+    let _ = std::fs::remove_file(&gen);
+    let _ = std::fs::rename(path, gen);
 }
 
 /// Events within the window, oldest first. A torn trailing line (crash
@@ -142,6 +175,7 @@ pub fn render(events: &[Event], now: u64) -> String {
                 }
             }
             Event::Unpaused { .. } => changes.push(e),
+            Event::Stopped { .. } => changes.push(e),
         }
     }
 
@@ -217,6 +251,10 @@ pub fn render(events: &[Event], now: u64) -> String {
                 Event::Unpaused { t } => {
                     s.push_str(&format!("  {}  protection resumed\n", ago(*t)))
                 }
+                Event::Stopped { t, why } => s.push_str(&format!(
+                    "  {}  protection STOPPED ({why}) - blocks stay listed, nothing enforced until it starts again\n",
+                    ago(*t)
+                )),
                 _ => unreachable!(),
             }
         }
@@ -325,5 +363,52 @@ mod tests {
     #[test]
     fn empty_window_renders_honestly() {
         assert!(render(&[], 1000).contains("nothing to report"));
+    }
+
+    #[test]
+    fn stopped_round_trips_and_renders_with_its_reason() {
+        let p = test_dir("events-stopped").join("e.jsonl");
+        let _ = std::fs::remove_file(&p);
+        append(
+            &p,
+            &Event::Stopped {
+                t: 500,
+                why: "stopped from the tray".into(),
+            },
+        )
+        .unwrap();
+        let win = recent(&p, 600, 1000);
+        assert_eq!(
+            win[0],
+            Event::Stopped {
+                t: 500,
+                why: "stopped from the tray".into()
+            }
+        );
+        let text = render(&win, 1000);
+        assert!(text.contains("protection STOPPED (stopped from the tray)"));
+    }
+
+    #[test]
+    fn oversized_log_rotates_to_a_single_generation() {
+        let dir = test_dir("events-rotate");
+        let p = dir.join("e.jsonl");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(dir.join("e.jsonl.1"));
+        // force the cap via the shared helper's threshold: write past it
+        std::fs::write(&p, vec![b'x'; (EVENTS_ROTATE_CAP as usize) + 1]).unwrap();
+        rotate_if_huge(&p);
+        assert!(dir.join("e.jsonl.1").exists());
+        assert!(!p.exists());
+
+        // a second rotation replaces the .1 generation rather than piling up
+        std::fs::write(&p, vec![b'y'; (EVENTS_ROTATE_CAP as usize) + 1]).unwrap();
+        rotate_if_huge(&p);
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("e.jsonl."))
+            .collect();
+        assert_eq!(kept.len(), 1);
     }
 }

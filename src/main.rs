@@ -17,6 +17,8 @@
 //!   ultrafast --block-ip 5.5.5.5           # (auto-undone if it breaks you)
 //!   ultrafast --unblock 5.5.5.5            # any block is one command from gone
 //!   ultrafast --pause [--for 60] | --unpause
+//!   ultrafast --stop [--why text]          # lift all UF rules, keep the
+//!                                          #   blocked set, LOG the stop
 //!
 //! Phase 2 rides along with --enforce unless --no-heal: when the FOREGROUND
 //! app keeps getting SYN_SENT-dropped against one of our blocks while a
@@ -39,7 +41,7 @@ mod svc;
 mod tcp;
 mod win;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -82,6 +84,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--unpause") {
         run_pause(&args, false);
+        return;
+    }
+    if args.iter().any(|a| a == "--stop") {
+        run_stop(&args);
         return;
     }
     if args.iter().any(|a| a == "--gate") {
@@ -148,6 +154,15 @@ fn log_event(args: &[String], ev: events::Event) {
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+/// Human attribution for a blocked attempt: the hosted service names when
+/// the pid is a known svchost ("DiagTrack+utcsvc"), the exe name otherwise.
+fn app_label(pid: u32, svchosts: &HashMap<u32, String>) -> String {
+    match svchosts.get(&pid) {
+        Some(services) => services.clone(),
+        None => win::exe_name_for_pid(pid),
+    }
 }
 
 // ── shadow (Phase 0) ──────────────────────────────────────────────────────
@@ -366,6 +381,11 @@ fn run_enforce(args: &[String]) {
         // view. Needs no drop-log: the half-open connection IS the record.
         if !paused_now {
             let mut seen_now: HashSet<(u32, IpAddr)> = HashSet::new();
+            // Service-level attribution, built lazily (one SCM call, and
+            // only when something actually hit): a svchost pid carries the
+            // names of the services it hosts - the feed should say
+            // "DiagTrack", not "svchost.exe".
+            let mut svchost_names: Option<HashMap<u32, String>> = None;
             for c in &syn_snapshot {
                 let active =
                     state.blocked.contains_key(&c.remote) && !state.gates.contains_key(&c.remote);
@@ -374,6 +394,8 @@ fn run_enforce(args: &[String]) {
                 }
                 let pair = (c.pid, c.remote);
                 if seen_now.insert(pair) && last_attempts.insert(pair) {
+                    let svchosts =
+                        svchost_names.get_or_insert_with(|| svc::svchost_map().unwrap_or_default());
                     let class = state
                         .blocked
                         .get(&c.remote)
@@ -384,7 +406,7 @@ fn run_enforce(args: &[String]) {
                         events::Event::BlockedAttempt {
                             t: now(),
                             ip: c.remote.to_string(),
-                            app: win::exe_name_for_pid(c.pid),
+                            app: app_label(c.pid, svchosts),
                             class,
                         },
                     );
@@ -855,4 +877,43 @@ fn run_pause(args: &[String], pause: bool) {
         log_event(args, events::Event::Unpaused { t: now() });
         println!("resumed — the engine re-applies blocks within one tick (start it if it is not running)");
     }
+}
+
+/// Full stop: lift every UF rule, keep the blocked set, and LOG the stop -
+/// a protection gap must always carry its reason for later inspection
+/// (--recent, the app's Changes section). Protection resumes when the
+/// engine next starts. An engine (--enforce) still running would re-apply
+/// blocks within one tick, so stop it too - the tray does exactly that.
+fn run_stop(args: &[String]) {
+    if !fw::is_elevated() {
+        eprintln!("--stop needs an elevated shell.");
+        std::process::exit(2);
+    }
+    let path = state_path(args);
+    let _lock = store::StateLock::acquire(&lock_for(&path));
+    let state = load_state(&path);
+    let Ok(mut fw) = fw::ComFirewall::new() else {
+        eprintln!("firewall COM unavailable");
+        std::process::exit(2);
+    };
+    let mut lifted = 0u32;
+    for name in fw.list_uf_rules().unwrap_or_default() {
+        if let Some(ip) = name.strip_prefix(fw::UF_RULE_PREFIX) {
+            if fw.remove_block_rule(ip).is_ok() {
+                lifted += 1;
+            }
+        }
+    }
+    let why = flag_value(args, "--why").unwrap_or_else(|| "command line".into());
+    log_event(
+        args,
+        events::Event::Stopped {
+            t: now(),
+            why: format!("{lifted} rule(s) lifted - {why}"),
+        },
+    );
+    println!(
+        "stopped - {lifted} UF rule(s) lifted, {} target(s) kept listed; protection resumes when the engine starts",
+        state.blocked.len()
+    );
 }

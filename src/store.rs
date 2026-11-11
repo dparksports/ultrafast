@@ -80,10 +80,16 @@ impl State {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(s) => s,
                 Err(_) => {
-                    // Unparseable = torn/corrupt. Preserve the evidence,
-                    // start empty, and let reconcile fail toward blocked by
-                    // adopting any UF rules still registered.
-                    let _ = std::fs::rename(path, path.with_extension("corrupt"));
+                    // Unparseable = torn/corrupt. Preserve the evidence
+                    // under a unix-stamped name (never clobber a prior
+                    // corrupt file), start empty, and let reconcile fail
+                    // toward blocked by adopting any UF rules still
+                    // registered.
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = std::fs::rename(path, path.with_extension(format!("corrupt-{ts}")));
                     State::default()
                 }
             },
@@ -213,12 +219,17 @@ pub fn plan(state: &State, uf_rule_names: &[String], now: u64) -> Vec<Op> {
 
     let mut ops = Vec::new();
 
-    // 0. Global pause: lift every UF rule, touch no state — the blocked
-    // set survives, expiry of the pause re-arms via the normal path below.
+    // 0. Global pause: lift every UF rule WE have state for, touch no
+    // state - the blocked set survives, expiry of the pause re-arms via
+    // the normal path below. Orphan rules (registered, no state entry)
+    // stay put: deleting one would fail toward UNBLOCKED, and adoption
+    // resumes after the pause.
     if let Some(until) = state.paused_until_unix {
         if until > now {
             for ip in &present {
-                ops.push(Op::DelRule(*ip));
+                if state.blocked.contains_key(ip) {
+                    ops.push(Op::DelRule(*ip));
+                }
             }
             return ops;
         }
@@ -304,6 +315,23 @@ mod tests {
     }
 
     #[test]
+    fn pause_keeps_orphan_rules_blocked() {
+        // A rule with no state entry (crashed run) must NOT be lifted by a
+        // pause: deleting it would fail toward unblocked, and nothing
+        // would re-arm it after the pause expires.
+        let mut st = State::default();
+        st.blocked.insert(ip(9, 9, 9, 9), entry());
+        st.paused_until_unix = Some(500); // active at now=100
+        let names = vec![
+            crate::fw::rule_name_for("9.9.9.9"), // known: lifted
+            crate::fw::rule_name_for("3.3.3.3"), // orphan: stays
+        ];
+        let ops = plan(&st, &names, 100);
+        assert!(ops.contains(&Op::DelRule(ip(9, 9, 9, 9))));
+        assert!(!ops.contains(&Op::DelRule(ip(3, 3, 3, 3))));
+    }
+
+    #[test]
     fn phase1_state_file_without_new_fields_loads() {
         // Exactly the schema Phase 1 wrote — no trial/pause/heal fields.
         let json = r#"{
@@ -372,11 +400,26 @@ mod tests {
 
     #[test]
     fn torn_state_starts_empty_and_preserves_evidence() {
-        let p = test_dir("torn").join("s.json");
+        let dir = test_dir("torn");
+        let p = dir.join("s.json");
+        let _ = std::fs::remove_file(&p);
+        // prior runs of this test leave timestamped evidence behind
+        for e in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+            if e.file_name().to_string_lossy().starts_with("s.corrupt-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         std::fs::write(&p, b"{\"blocked\": {\"1.2.3.4\"").unwrap();
         let st = State::load(&p);
         assert!(st.blocked.is_empty());
-        assert!(p.with_extension("corrupt").exists());
+        // evidence preserved under a unix-stamped name, and a second
+        // corruption never clobbers the first
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("s.corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
     }
 
     // ── planner ───────────────────────────────────────────────────────────

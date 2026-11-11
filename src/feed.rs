@@ -89,7 +89,8 @@ pub fn build(events: &[Event], now: u64) -> Vec<Row> {
             | Event::BlockRemoved { .. }
             | Event::GateExpired { .. }
             | Event::Adopted { .. }
-            | Event::Unpaused { .. } => changes.push(e),
+            | Event::Unpaused { .. }
+            | Event::Stopped { .. } => changes.push(e),
             Event::Paused { .. } => {} // expired pause is not news
         }
     }
@@ -169,6 +170,10 @@ fn change_text(e: &Event) -> Option<(u64, String)> {
             format!("protection paused, {} min left", (until - t) / 60),
         ),
         Event::Unpaused { t } => (*t, "protection resumed".into()),
+        Event::Stopped { t, why } => (
+            *t,
+            format!("protection stopped ({why}) - resumes when ultrafast starts again"),
+        ),
         _ => return None,
     })
 }

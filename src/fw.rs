@@ -68,13 +68,23 @@ impl ComFirewall {
     pub fn new() -> Result<Self, String> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            // S_FALSE (already initialized on this thread) is fine.
+            // S_FALSE (already initialized on this thread) is fine - and
+            // still must be balanced by a CoUninitialize, exactly like a
+            // fresh success. Every successful path below owns exactly one
+            // CoUninitialize: Drop when the struct is built, an explicit
+            // call on the creation-failure path (Drop never runs for a
+            // value that was never constructed).
             if hr.is_err() {
                 return Err(format!("CoInitializeEx: {hr:?}"));
             }
             let outer: Option<&windows::core::IUnknown> = None;
-            let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, outer, CLSCTX_ALL)
-                .map_err(|e| format!("CoCreateInstance(NetFwPolicy2): {e}"))?;
+            let policy: INetFwPolicy2 = match CoCreateInstance(&NetFwPolicy2, outer, CLSCTX_ALL) {
+                Ok(p) => p,
+                Err(e) => {
+                    CoUninitialize();
+                    return Err(format!("CoCreateInstance(NetFwPolicy2): {e}"));
+                }
+            };
             Ok(Self { policy })
         }
     }

@@ -115,6 +115,21 @@ fn run_cli_visible(args: &[&str]) {
         .ok();
 }
 
+/// Run one CLI command to completion (hidden). Stop uses this: the stop
+/// must actually land - rules lifted, the Stopped event logged - before
+/// this process exits.
+fn run_cli_wait(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new(cli_path())
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+}
+
 /// 32x32 green shield HICON generated in code - the product's face is
 /// generated, like everything else here. 32-bpp color rows, opaque AND
 /// mask. CreateIcon color bits are DIB-ordered: each pixel is a u32
@@ -241,6 +256,11 @@ unsafe fn show_menu(hwnd: HWND) {
             toast("ultrafast", "Protection resumed.");
         }
         M_STOP => {
+            // Kill the engine FIRST (a live engine re-applies lifted rules
+            // within one tick), then run --stop to completion: every UF
+            // rule comes out, the blocked set stays listed, and the stop is
+            // LOGGED with its reason so the protection gap is inspectable
+            // later (--recent, the app's Changes section).
             if let Some(lock) = ENGINE.get() {
                 if let Ok(mut guard) = lock.lock() {
                     if let Some(child) = guard.as_mut() {
@@ -249,6 +269,17 @@ unsafe fn show_menu(hwnd: HWND) {
                     *guard = None;
                 }
             }
+            let state_arg = paths::state_default().to_string_lossy().into_owned();
+            let events_arg = paths::events_default().to_string_lossy().into_owned();
+            let _ = run_cli_wait(&[
+                "--stop",
+                "--why",
+                "stopped from the tray",
+                "--state",
+                &state_arg,
+                "--events",
+                &events_arg,
+            ]);
             remove_tray(hwnd);
             PostQuitMessage(0);
         }

@@ -5,9 +5,9 @@
 - **Phase 0 (default):** shadow — observes everything the governor would act on and **blocks nothing**.
 - **Phase 1 (opt-in):** enforcement, **seeded from AutoCommand's own blocked list** — the IPs you already decided to block in AutoCommand become the governor's enforced set, maintained in its own `UF-BLOCK` rule namespace with gates, expiry, and crash-safe reconcile.
 - **Phase 2:** silent healing — foreground+retry opens a 10-minute gate, no dialogs.
-- **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, and a **tray app** for non-technical users.
+- **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, `--stop`, and a **tray app** for non-technical users.
 
-Private until ready.
+State, events and logs live in `%LOCALAPPDATA%\ultrafast\` — every binary (console, tray, app) agrees on that home regardless of launch directory. Logs rotate at 4 MiB so the always-appended streams stay bounded.
 
 From [AutoCommand](https://github.com/dparksports/autocommand): most blocks land on svchost subprocesses, and the only user-visible fix needed is "unblock that one IP." ultrafast inverts the default: svchost egress is denied unless carved out, temporarily gated, or permanently allowed — with no dialogs in the user's way.
 
@@ -71,8 +71,11 @@ ultrafast --enforce --from-autocommand            # enforce AutoCommand's blocke
 ultrafast --enforce --from-autocommand --sweep    #   + adopt live svchost egress (carve-outs applied)
 ultrafast --gate 20.59.87.227 --for 10            # temporary 10-minute allow
 ultrafast --reblock 20.59.87.227                  # immediate re-block
+ultrafast --stop [--why text]                     # lift all UF rules, keep the blocked set, LOG the stop
 ultrafast --status                                # state + rule view (unelevated OK)
 ```
+
+`--stop` (also the tray's *Stop ultrafast*) lifts every `UF-BLOCK` rule and keeps the blocked set listed; protection resumes when the engine next starts. Every stop is logged to the activity stream with its reason, so a protection gap is always inspectable later via `--recent` or the app's Changes section.
 
 How it behaves:
 
@@ -84,11 +87,12 @@ How it behaves:
 - **Gates** — `--gate IP --for N` suppresses one target's rule for N minutes; the enforce loop re-blocks automatically on expiry. This is the Phase 2 silent-healing seam, manually driven for now.
 - **Refusal, not failure** — enforce/gate/reblock without an elevated token exit with one plain-English line; shadow mode needs no elevation at all.
 
-Verified: 62 unit tests (policy core + healer guardrails + planner convergence matrix + seed parser against the real blocks.txt line format + state lock + path resolution), clippy `-D warnings`, and an unelevated smoke of the refusal/status paths. The COM enforcement path itself needs an elevated shell on a live machine — that's the first soak step.
+Verified: 71 unit tests (policy core + healer guardrails + planner convergence matrix + seed parser against the real blocks.txt line format + state lock + path resolution + log rotation + service-name joining), clippy `-D warnings`, and an unelevated smoke of the refusal/status paths. The COM enforcement path itself needs an elevated shell on a live machine — that's the first soak step.
 
 ## Known limits of Phase 0 (observed, not guessed)
 
 - **TCP only.** The kernel owner table (`GetExtendedTcpTable`) sees TCP connections with owning PIDs — validated live against `Get-NetTCPConnection` on a quiet machine (both correctly reported 3 established, 0 svchost-owned).
+- **DNS-over-HTTPS is not carved out.** The DNS carve-out matches remote port 53; a resolver reached over DoH (`:443`) classifies as ordinary egress. If a system is configured for DoH, blocking the resolver's IP breaks name resolution for everything — the CDN carve-out list often covers the big public resolvers, but that is incidental, not policy. A DoH-aware carve-out lands with the classification phase.
 - **UDP remote endpoints are structurally invisible** in the owner tables: `GetExtendedUdpTable` lists *bound sockets* (local address/port + PID), never destinations — and DNS rides UDP. So UDP egress discovery (svchost telemetry over UDP, resolver traffic) needs ETW/WFP and lands with the hit-detection phase, where the DNS carve-out is also enforced at the rule level. Getting this limit on record early is exactly what the shadow phase is for.
 
 ## Security posture

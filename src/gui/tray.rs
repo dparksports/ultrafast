@@ -65,10 +65,13 @@ pub fn create(hinst: HINSTANCE) -> HWND {
         nid.uCallbackMessage = TRAY_MSG;
         nid.hIcon = shield_icon();
         let mut tip: [u16; 128] = [0; 128];
-        let text: Vec<u16> = "ultrafast - Windows background apps, off the internet"
-            .encode_utf16()
-            .take(127)
-            .collect();
+        let text: Vec<u16> = format!(
+            "ultrafast {} - Windows background apps, off the internet",
+            crate::VERSION,
+        )
+        .encode_utf16()
+        .take(127)
+        .collect();
         tip[..text.len()].copy_from_slice(&text);
         nid.szTip = tip;
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {

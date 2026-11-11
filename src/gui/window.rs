@@ -1054,7 +1054,7 @@ pub fn create(hinst: windows::Win32::Foundation::HINSTANCE) -> HWND {
         let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             class_name,
-            w!("ultrafast"),
+            PCWSTR(super::wide(&format!("ultrafast {}", crate::VERSION)).as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VSCROLL,
             60,
             60,

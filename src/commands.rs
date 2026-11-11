@@ -177,7 +177,28 @@ pub fn dispatch(args: &[String]) {
         return;
     }
 
-    run_shadow(args);
+    if args.iter().any(|a| a == "--shadow" || a == "--once") {
+        run_shadow(args);
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        out!("ultrafast {}", crate::VERSION);
+        return;
+    }
+    // Unknown flags and bare invocation are USAGE, not a silent infinite
+    // observation loop: a typo like "--statu" must say so and exit.
+    if args.is_empty() {
+        out!("ultrafast {} - the svchost egress governor", crate::VERSION);
+    } else {
+        errout!("unknown flag(s): {}", args.join(" "));
+    }
+    out!("usage: ultrafast-cli [--version] [--shadow [--once]] [--enforce [--sweep]]");
+    out!("       --status | --recent | --list | --versions | --show <id> | --use-version <id>");
+    out!("       --block-host <name> | --block-ip <ip> | --block-proc <exe> | --unblock <ip>");
+    out!("       --unblock-proc <exe> | --gate <ip> --for <min> | --reblock <ip>");
+    out!("       --pause [--for <min>] | --unpause | --stop | --export <file> | --restore");
+    out!("       --import-autocommand | --simulate");
+    std::process::exit(2);
 }
 
 fn now() -> u64 {

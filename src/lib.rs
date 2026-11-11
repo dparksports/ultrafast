@@ -14,6 +14,8 @@
 //! state store + reconcile planner, the firewall COM seam, the event
 //! stream, and the command implementations.
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod commands;
 pub mod events;
 pub mod feed;

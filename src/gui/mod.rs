@@ -25,7 +25,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MessageBoxW, PostMessageW, PostQuitMessage, SetForegroundWindow,
-    ShowWindow, TranslateMessage, MB_ICONINFORMATION, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    ShowWindow, TranslateMessage, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_YESNO, MSG, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL,
 };
 
 pub(crate) const WM_NEW_EVENTS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
@@ -351,20 +352,105 @@ fn watch_state(h: SendHwnd) {
 
 // ── entry ──────────────────────────────────────────────────────────────────
 
+/// Takeover requested via `--takeover` (set by the elevated relaunch).
+static TAKEOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entry for the `--takeover` self-relaunch: same GUI, but an existing
+/// instance is replaced without asking again (the user already chose).
+pub fn run_takeover() {
+    TAKEOVER.store(true, std::sync::atomic::Ordering::Relaxed);
+    run();
+}
+
+/// Terminate every other ultrafast.exe process (the running GUI and its
+/// engine child). Deliberately WITHOUT lifting rules first: kill-then-
+/// adopt has no protection gap - the UF rules stay up and this engine
+/// adopts them on start (orphan adoption, soak T8).
+fn kill_other_instances() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let me = std::process::id();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+        while ok {
+            let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+            if name == "ultrafast.exe" && pe.th32ProcessID != me {
+                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pe.th32ProcessID) {
+                    let _ = TerminateProcess(h, 1);
+                    let _ = CloseHandle(h);
+                }
+            }
+            ok = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+}
+
 /// GUI main: one instance, one thread, tray + window, one pump.
 pub fn run() {
     unsafe {
         // One GUI, ever - and therefore one engine child. The check must
         // come BEFORE the engine spawn or a second GUI would still spawn a
-        // second enforcer.
+        // second enforcer. A second launch gets CHOICES, not silence.
         if already_running(w!("Local\\ultrafast-gui")) {
-            // Never silent: a second launch that just vanishes reads as
-            // "ultrafast is broken". Say where the running one lives.
-            let text = HSTRING::from(
-                "ultrafast is already running - look for the green shield in your tray (right-click it for the menu).\n\nTo run a new copy (e.g. after an update): stop the current one first - tray -> Stop ultrafast - then launch again.",
-            );
-            let _ = MessageBoxW(None, &text, w!("ultrafast"), MB_ICONINFORMATION);
-            return;
+            let takeover = TAKEOVER.load(std::sync::atomic::Ordering::Relaxed);
+            if !takeover {
+                let text = HSTRING::from(&format!(
+                    "Another ultrafast is already running (look for the green shield in the tray).\n\n\
+                     YES - update & restart: stop the running one and start this build ({}) now. \
+                     Protection stays on the whole time.\n\n\
+                     NO - keep the current one; this launch exits.",
+                    crate::VERSION
+                ));
+                let choice = MessageBoxW(None, &text, w!("ultrafast"), MB_YESNO | MB_ICONQUESTION);
+                if choice != IDYES {
+                    return;
+                }
+            }
+            // The user chose takeover (or arrived via --takeover).
+            if !crate::fw::is_elevated() {
+                // Replacing an elevated instance needs the token: relaunch
+                // ourselves elevated with --takeover (the prompt the user
+                // already implicitly accepted by choosing YES).
+                if let Some(exe) = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.into_string().ok())
+                {
+                    let _ = ShellExecuteW(
+                        None,
+                        w!("runas"),
+                        &HSTRING::from(exe),
+                        &HSTRING::from("--takeover"),
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return;
+            }
+            kill_other_instances();
+            // wait for the mutex to die with the old process
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while already_running(w!("Local\\ultrafast-gui")) {
+                if std::time::Instant::now() >= deadline {
+                    let text = HSTRING::from(
+                        "Could not stop the other ultrafast instance (it may be protected). \
+                         Use its tray menu -> Stop ultrafast, then launch again.",
+                    );
+                    let _ = MessageBoxW(None, &text, w!("ultrafast"), MB_ICONERROR);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         }
 
         // COM for the toasts on the UI thread.

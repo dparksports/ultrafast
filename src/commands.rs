@@ -115,6 +115,15 @@ pub fn dispatch(args: &[String]) {
         run_import_autocommand(args);
         return;
     }
+    // hidden: the simulation probe child and the simulation itself
+    if args.iter().any(|a| a == "--sim-probe") {
+        run_sim_probe(args);
+        return;
+    }
+    if args.iter().any(|a| a == "--simulate") {
+        run_simulate(args);
+        return;
+    }
     if args.iter().any(|a| a == "--list") {
         run_list(args);
         return;
@@ -1703,4 +1712,160 @@ fn run_use_version(args: &[String], id: &str) {
         "armed version {vid}: +{added} new, -{removed} removed ({} targets now); history kept - '--use-version latest' returns to the newest",
         state.blocked.len()
     );
+}
+
+/// Simulation probe (hidden, used by --simulate): hammer TCP connects at
+/// the given ips for N seconds so the kernel holds SYN_SENT rows the
+/// engine tick can observe. Never foreground => never auto-gated.
+fn run_sim_probe(args: &[String]) {
+    let ips: Vec<IpAddr> = flag_value(args, "--sim-probe")
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let secs: u64 = flag_value(args, "--for")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(18);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        for ip in &ips {
+            let _ = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::new(*ip, 443),
+                std::time::Duration::from_secs(2),
+            );
+        }
+    }
+}
+
+/// Simulate, live and labeled, what happens when a WATCHED process
+/// transmits to BLOCKED addresses: a canary is blocked, this exe is put
+/// on the watchlist for the run, real SYN packets fly, and the engine's
+/// own machinery records the story - blocked attempts (dropped +
+/// attributed) and, for an UNKNOWN address, watchlist adoption. Then
+/// everything is cleaned up; only the labeled events remain.
+fn run_simulate(args: &[String]) {
+    if !fw::is_elevated() {
+        errout!("--simulate needs an elevated shell (it flips real rules).");
+        std::process::exit(2);
+    }
+    use std::net::Ipv4Addr;
+    let hit_blocked: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 201)); // blocked canary
+    let unknown: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 202)); // adoption canary
+    let probe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "ultrafast.exe".into());
+
+    let path = state_path(args);
+    let ev_path = events_path(args);
+    {
+        let _lock = store::StateLock::acquire(&lock_for(&path));
+        let mut state = load_state(&path);
+        // 1. arm the canary block and the temporary watch entry
+        state.blocked.insert(
+            hit_blocked,
+            store::Entry {
+                origin: Origin::User {
+                    intent: "simulation canary (blocked)".into(),
+                    note: String::new(),
+                },
+                since_unix: now(),
+                class: "simulation".into(),
+                trial_until_unix: None,
+            },
+        );
+        state.proc_blocks.insert(
+            probe_name.clone(),
+            store::ProcWatch {
+                since_unix: now(),
+                note: "simulation (removed afterwards)".into(),
+            },
+        );
+        let _ = state.save(&path);
+        publish(&state, &path);
+        log_event(
+            args,
+            events::Event::BlockAdded {
+                t: now(),
+                ip: hit_blocked.to_string(),
+                by: "simulation".into(),
+                note: " watched-process simulation starting".into(),
+            },
+        );
+        let _ = fw::ComFirewall::new().map(|mut f| f.add_block_rule(&hit_blocked.to_string()));
+
+        // 2. real packets: SYN at the blocked canary and the unknown one
+        out!("simulation: {probe_name} (watchlisted) transmitting for ~18 s...");
+        run_sim_probe(&[
+            "--sim-probe".into(),
+            format!("{hit_blocked},{unknown}"),
+            "--for".into(),
+            "18".into(),
+        ]);
+
+        // 3. give the engine a tick to observe, then judge from events
+        std::thread::sleep(Duration::from_secs(6));
+        let evs = events::recent(&ev_path, 120, now());
+        let attempt_seen = evs.iter().rev().take(20).any(|e| {
+            matches!(e, events::Event::BlockedAttempt { ip, .. } if *ip == hit_blocked.to_string())
+        });
+        let adopted_seen = state_watches(&path, &probe_name)
+            && evs.iter().rev().take(20).any(|e| {
+                matches!(e, events::Event::BlockAdded { by, .. } if by == "proc watchlist")
+                    || matches!(&e, events::Event::BlockAdded { by, .. } if by == "simulation")
+            });
+        // adoption lands in STATE, not just events - check state directly
+        let state = load_state(&path);
+        let adopted_real = state
+            .blocked
+            .get(&unknown)
+            .map(|e| matches!(e.origin, Origin::ProcWatch))
+            .unwrap_or(false);
+
+        // 4. cleanup: watch entry off, canaries out, rules gone
+        let mut state = state;
+        state.proc_blocks.remove(&probe_name);
+        state.blocked.remove(&hit_blocked);
+        state.blocked.remove(&unknown);
+        state.gates.remove(&hit_blocked);
+        state.gates.remove(&unknown);
+        let _ = state.save(&path);
+        publish(&state, &path);
+        if let Ok(mut f) = fw::ComFirewall::new() {
+            let _ = f.remove_block_rule(&hit_blocked.to_string());
+            let _ = f.remove_block_rule(&unknown.to_string());
+        }
+        log_event(
+            args,
+            events::Event::BlockRemoved {
+                t: now(),
+                ip: "simulation canaries".into(),
+                why: "simulation ended (watch entry removed, canaries unblocked)".into(),
+            },
+        );
+
+        out!("simulation verdict:");
+        out!(
+            "  transmit -> BLOCKED ip    : {}",
+            if attempt_seen {
+                "dropped + recorded as a blocked attempt (the feed shows it)"
+            } else {
+                "NOT recorded - is the engine (GUI) running? it writes the events"
+            }
+        );
+        out!(
+            "  transmit -> UNKNOWN ip    : {}",
+            if adopted_real {
+                "ADOPTED by the watchlist (new target, proc provenance) - now cleaned up"
+            } else {
+                "not adopted (engine not running or tick missed it)"
+            }
+        );
+        let _ = adopted_seen;
+    }
+}
+
+fn state_watches(path: &std::path::Path, name: &str) -> bool {
+    load_state(path).proc_blocks.contains_key(name)
 }

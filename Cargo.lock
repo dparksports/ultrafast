@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast"
-version = "2026.11.10"
+version = "2026.11.11"
 dependencies = [
  "ipnet",
  "serde",

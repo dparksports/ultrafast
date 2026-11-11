@@ -5,9 +5,11 @@
 - **Phase 0 (default):** shadow — observes everything the governor would act on and **blocks nothing**.
 - **Phase 1 (opt-in):** enforcement, **seeded from AutoCommand's own blocked list** — the IPs you already decided to block in AutoCommand become the governor's enforced set, maintained in its own `UF-BLOCK` rule namespace with gates, expiry, and crash-safe reconcile.
 - **Phase 2:** silent healing — foreground+retry opens a 10-minute gate, no dialogs.
-- **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, `--stop`, and a **tray app** for non-technical users.
+- **UX layer:** activity stream (`--recent`), intent-based adding with 24-hour trial auto-undo (`--block-host`/`--block-ip`), `--unblock`, `--pause`, `--stop`, and a **GUI app** (tray + activity window) for non-technical users.
 
-State, events and logs live in `%LOCALAPPDATA%\ultrafast\` — every binary (console, tray, app) agrees on that home regardless of launch directory. Logs rotate at 4 MiB so the always-appended streams stay bounded.
+**Two exes, one product:** `ultrafast.exe` is the main app — tray + activity window in one process; the engine and every mutation run as *self-spawned hidden children of the same binary*, so the exe is complete on its own. `ultrafast-cli.exe` is the console front-end with the same verbs. They share the canonical state file and advisory lock, so CLI commands take effect within one engine tick. Download the zip, extract, right-click `ultrafast.exe` → **Run as administrator**.
+
+State, events and logs live in `%LOCALAPPDATA%\ultrafast\` — both binaries agree on that home regardless of launch directory. Logs rotate at 4 MiB so the always-appended streams stay bounded.
 
 From [AutoCommand](https://github.com/dparksports/autocommand): most blocks land on svchost subprocesses, and the only user-visible fix needed is "unblock that one IP." ultrafast inverts the default: svchost egress is denied unless carved out, temporarily gated, or permanently allowed — with no dialogs in the user's way.
 
@@ -25,7 +27,7 @@ Each pass, every 5 seconds:
 4. **Log, block nothing.** Decisions land in `ultrafast-shadow.jsonl`; a human-readable summary prints to stdout.
 
 ```text
-$ ultrafast --once
+$ ultrafast-cli --shadow --once
 ultrafast — PHASE 0 SHADOW (observes only, blocks nothing)
 would block 3 target(s), carve out 2 (5 observed):
   DiagTrack  20.50.10.1:443  [4182]
@@ -66,13 +68,13 @@ One console line is the entire user-visible footprint:
 ## Phase 1 — enforcement (opt-in)
 
 ```
-# from an elevated shell
-ultrafast --enforce --from-autocommand            # enforce AutoCommand's blocked IPs
-ultrafast --enforce --from-autocommand --sweep    #   + adopt live svchost egress (carve-outs applied)
-ultrafast --gate 20.59.87.227 --for 10            # temporary 10-minute allow
-ultrafast --reblock 20.59.87.227                  # immediate re-block
-ultrafast --stop [--why text]                     # lift all UF rules, keep the blocked set, LOG the stop
-ultrafast --status                                # state + rule view (unelevated OK)
+# from an elevated shell (ultrafast-cli; ultrafast.exe takes the same verbs)
+ultrafast-cli --enforce --from-autocommand            # enforce AutoCommand's blocked IPs
+ultrafast-cli --enforce --from-autocommand --sweep    #   + adopt live svchost egress (carve-outs applied)
+ultrafast-cli --gate 20.59.87.227 --for 10            # temporary 10-minute allow
+ultrafast-cli --reblock 20.59.87.227                  # immediate re-block
+ultrafast-cli --stop [--why text]                     # lift all UF rules, keep the blocked set, LOG the stop
+ultrafast-cli --status                                # state + rule view (unelevated OK)
 ```
 
 `--stop` (also the tray's *Stop ultrafast*) lifts every `UF-BLOCK` rule and keeps the blocked set listed; protection resumes when the engine next starts. Every stop is logged to the activity stream with its reason, so a protection gap is always inspectable later via `--recent` or the app's Changes section.
@@ -106,9 +108,11 @@ Verified: 71 unit tests (policy core + healer guardrails + planner convergence m
 ## Building
 
 ```powershell
-cargo build --release   # ~a few MB single exe, no runtime
+cargo build --release   # ultrafast.exe (GUI: tray + window) + ultrafast-cli.exe
 cargo test              # policy core tests
 ```
+
+`ultrafast.exe` is the GUI app — tray shield + activity window in one process (closing the window hides it; the tray owns the lifetime). It runs the engine and every mutation by spawning *itself* hidden, so it never depends on a sibling exe. `ultrafast-cli.exe` is the console front-end. The release zip contains both plus this README.
 
 ## License
 

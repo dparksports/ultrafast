@@ -1,0 +1,298 @@
+//! The GUI face - tray + activity window in ONE process, one UI thread,
+//! one message pump. Never a second engine: the enforcement loop and every
+//! mutation run as SELF-SPAWNED hidden children of this same binary
+//! (current_exe), so there is no sibling path to guess and nothing a user
+//! can lose by moving the exe. The file is the bus: the window reads the
+//! canonical state/events, the tray tails the event stream for toasts,
+//! and the engine child re-reads state every tick.
+//!
+//! Run elevated (right-click -> Run as administrator) so the engine child
+//! inherits the token.
+
+pub mod tray;
+pub mod window;
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow, ShowWindow,
+    TranslateMessage, MSG, SW_RESTORE, SW_SHOW,
+};
+
+pub(crate) const WM_NEW_EVENTS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+pub(crate) const WM_STATE_TICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+
+static ENGINE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+/// The activity window's hwnd as a raw word (HWND is not Send; the UI
+/// thread is the only writer, watchers only read it to post messages).
+static APP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn app_hwnd() -> HWND {
+    HWND(std::sync::atomic::AtomicIsize::load(&APP_HWND, Ordering::Relaxed) as *mut _)
+}
+
+fn remember_app_hwnd(h: HWND) {
+    APP_HWND.store(h.0 as isize, Ordering::Relaxed);
+}
+
+/// Show/raise the activity window (tray's "Open activity").
+pub fn show_app_window() {
+    let h = app_hwnd();
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+// ── self-spawn ─────────────────────────────────────────────────────────────
+
+/// Spawn this binary again with `args`, hidden, output discarded. This is
+/// how the GUI runs the engine and every mutation verb - the child is the
+/// same exe, routed by commands::dispatch.
+pub fn spawn_self(args: &[&str]) -> Option<Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Run one self-spawned command to completion. Stop uses this: the stop
+/// must actually land - rules lifted, the Stopped event logged - before
+/// the tray goes away.
+pub fn spawn_self_wait(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().map_err(std::io::Error::other)?;
+    Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+}
+
+/// Kill the engine child if we own one. Returns true when a child was
+/// killed. MUST happen before --stop: a live engine re-applies lifted
+/// rules within one tick.
+pub fn kill_engine_child() -> bool {
+    let Some(lock) = ENGINE.get() else {
+        return false;
+    };
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    let killed = guard
+        .as_mut()
+        .map(|child| child.kill().is_ok())
+        .unwrap_or(false);
+    *guard = None;
+    killed
+}
+
+/// Full stop from the GUI: engine child dead first, then --stop to
+/// completion (lifts every UF rule, keeps the blocked set, LOGS the stop
+/// with its reason), then the tray icon goes away and the pump quits.
+pub fn stop_everything(tray_hwnd: HWND) {
+    kill_engine_child();
+    let state_arg = crate::paths::state_default().to_string_lossy().into_owned();
+    let events_arg = crate::paths::events_default()
+        .to_string_lossy()
+        .into_owned();
+    let _ = spawn_self_wait(&[
+        "--stop",
+        "--why",
+        "stopped from the tray",
+        "--state",
+        &state_arg,
+        "--events",
+        &events_arg,
+    ]);
+    tray::remove(tray_hwnd);
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
+/// True when another process in this session already holds the name.
+/// The mutex handle is intentionally leaked so it outlives the message
+/// pump; window classes are per-process, so RegisterClassW alone cannot
+/// guard against a second launch.
+pub fn already_running(name: PCWSTR) -> bool {
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    };
+    // SYNCHRONIZE (0x00100000): enough access to ask "does it exist".
+    const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+    unsafe {
+        if OpenMutexW(SYNCHRONIZE, false, name).is_ok() {
+            return true;
+        }
+        CreateMutexW(None, true, name).is_ok_and(|h| !h.is_invalid())
+    }
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ── watchers ───────────────────────────────────────────────────────────────
+
+struct SendHwnd(HWND);
+unsafe impl Send for SendHwnd {}
+
+/// Tail the canonical activity stream: AutoGate/TrialDemoted become
+/// passive toasts (here, on this thread), and any new events nudge the
+/// window to refresh. Tailing, not replaying: events older than this
+/// process's start are already-seen news.
+fn watch_events(h: SendHwnd) {
+    use std::io::Read;
+    let path: PathBuf = crate::paths::events_default();
+    let boot = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut offset: usize = 0;
+    let mut first = true;
+    loop {
+        if let Ok(mut f) = std::fs::File::open(&path) {
+            let mut text = String::new();
+            if f.read_to_string(&mut text).is_ok() {
+                if text.len() >= offset {
+                    let fresh = &text[offset..];
+                    let mut n = 0usize;
+                    for line in fresh.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        n += 1;
+                        if let Ok(ev) = serde_json::from_str::<crate::events::Event>(line) {
+                            if first && ev.t() < boot {
+                                continue; // history: not toast-worthy
+                            }
+                            match ev {
+                                crate::events::Event::AutoGate { .. } => tray::toast(
+                                    "We let something through",
+                                    "An app you were using was blocked. It works now, and the block comes back by itself in 10 minutes.",
+                                ),
+                                crate::events::Event::TrialDemoted { app, .. } => tray::toast(
+                                    "We undid your new block",
+                                    &format!(
+                                        "It was stopping {app} from working. See the activity window if you still want it."
+                                    ),
+                                ),
+                                _ => {}
+                            }
+                        }
+                    }
+                    offset = text.len();
+                    first = false;
+                    if n > 0 {
+                        let _ = unsafe { PostMessageW(h.0, WM_NEW_EVENTS, WPARAM(n), LPARAM(0)) };
+                    }
+                } else {
+                    offset = 0; // truncated/rotated - re-read from the start
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Nudge the window to re-read the state file (status line).
+fn watch_state(h: SendHwnd) {
+    loop {
+        let _ = unsafe { PostMessageW(h.0, WM_STATE_TICK, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+// ── entry ──────────────────────────────────────────────────────────────────
+
+/// GUI main: one instance, one thread, tray + window, one pump.
+pub fn run() {
+    unsafe {
+        // One GUI, ever - and therefore one engine child. The check must
+        // come BEFORE the engine spawn or a second GUI would still spawn a
+        // second enforcer.
+        if already_running(w!("Local\\ultrafast-gui")) {
+            return;
+        }
+
+        // COM for the toasts on the UI thread.
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_up = hr.is_ok();
+
+        // 1. Start the engine (hidden): this same binary, self-spawned.
+        //    State and events are pinned to the canonical home explicitly
+        //    so engine, tray, window and CLI all share one bus.
+        let state_arg = crate::paths::state_default().to_string_lossy().into_owned();
+        let events_arg = crate::paths::events_default()
+            .to_string_lossy()
+            .into_owned();
+        let engine = spawn_self(&[
+            "--enforce",
+            "--from-autocommand",
+            "--state",
+            &state_arg,
+            "--events",
+            &events_arg,
+        ]);
+        let _ = ENGINE.set(Mutex::new(engine));
+
+        let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+
+        // 2. Tray (message-only window + icon), then the activity window.
+        //    The tray hwnd is owned by its own wnd_proc (Stop arrives
+        //    through the menu it opens); the pump below dispatches both.
+        let _tray_hwnd = tray::create(hinst);
+        let app_hwnd = window::create(hinst);
+
+        remember_app_hwnd(app_hwnd);
+        window::initial_refresh(app_hwnd);
+
+        // 3. Watcher threads. Toasts there init their own COM.
+        let h1 = SendHwnd(app_hwnd);
+        std::thread::spawn(move || {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            watch_events(h1);
+            // watcher threads never return; silence the lint if that changes
+        });
+        let h2 = SendHwnd(app_hwnd);
+        std::thread::spawn(move || watch_state(h2));
+
+        let _ = ShowWindow(app_hwnd, SW_SHOW);
+
+        // 4. One pump for both windows - the GUI lives as long as it runs.
+        let mut msg = MSG::default();
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if com_up {
+            CoUninitialize();
+        }
+    }
+}

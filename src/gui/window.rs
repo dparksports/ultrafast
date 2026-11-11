@@ -1,15 +1,9 @@
-//! ultrafast-app — the standalone native window: the activity feed built
-//! for READING. Every color comes from theme.rs (one token source: layered
-//! surfaces, one mint accent for interaction, pastel semantics for the
-//! feed). The window is a reader, never a second engine: it tails
-//! events.jsonl + ultrafast-state.json (the file is the bus) and routes
-//! actions through the same journal-ahead CLI the tray and console use.
-
-#![windows_subsystem = "windows"]
-
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+//! The activity window: the feed built for READING. Every color comes
+//! from the theme module (one token source: layered surfaces, one mint
+//! accent for interaction, pastel semantics for the feed). A reader,
+//! never a second engine: it tails the canonical events + state files
+//! (the file is the bus) and routes actions through self-spawned verbs.
+//! Closing the window hides it - the tray owns the process lifetime.
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -20,43 +14,30 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
     HGDIOBJ, NULL_PEN, PAINTSTRUCT, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    GetScrollInfo, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, SCROLLBAR_CONSTANTS, SCROLLINFO, SIF_ALL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    AdjustWindowRect, CreateWindowExW, DefWindowProcW, GetScrollInfo, RegisterClassW, SetTimer,
+    SetWindowPos, ShowWindow, SCROLLBAR_CONSTANTS, SCROLLINFO, SIF_ALL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, WHEEL_DELTA, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL,
     WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
-#[path = "../events.rs"]
-#[allow(dead_code)]
-mod events;
-#[path = "../feed.rs"]
-mod feed;
-#[path = "../paths.rs"]
-#[allow(dead_code)]
-mod paths;
-#[path = "../theme.rs"]
-mod theme;
+use super::{spawn_self, wide, WM_NEW_EVENTS, WM_STATE_TICK};
+use crate::feed::{self, Action, Row, SectionKind};
+use crate::theme::Theme;
+use crate::{events, paths};
 
-use feed::{Action, Row, SectionKind};
-use theme::Theme;
-
-const WM_NEW_EVENTS: u32 = WM_APP + 1;
-const WM_STATE_TICK: u32 = WM_APP + 2;
 const TIMER_TICK: usize = 1;
 const SB_VERT: i32 = 1; // SB_VERT raw value for SCROLLBAR_CONSTANTS
 
-// ── layout metrics (scaled by dpi/96) ─────────────────────────────────────
+// layout metrics (scaled by dpi/96)
 const HEADER_H: i32 = 52;
 const ROW_H: i32 = 46;
 const SECTION_H: i32 = 34;
 const MARGIN: i32 = 28;
-const CONTENT_MAX_W: i32 = 760; // reading width — never a wall of text
+const CONTENT_MAX_W: i32 = 760; // reading width - never a wall of text
 const DOT_D: i32 = 7;
 
 struct Fonts {
@@ -97,62 +78,6 @@ thread_local! {
     static UI: std::cell::RefCell<Option<Ui>> = const { std::cell::RefCell::new(None) };
 }
 
-fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn cli_path() -> PathBuf {
-    let p = exe_dir().join("ultrafast.exe");
-    if p.exists() {
-        p
-    } else {
-        PathBuf::from("ultrafast.exe")
-    }
-}
-
-fn run_cli(args: &[&str]) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = Command::new(cli_path())
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn make_font(dpi: u32, pt: i32, weight: i32, face: PCWSTR) -> HFONT {
-    unsafe {
-        let h = -((pt as i64 * dpi as i64) / 72) as i32;
-        CreateFontW(
-            h, 0, 0, 0, weight, 0, 0, 0, 1, /*DEFAULT_CHARSET*/
-            0, 0, 5, /*CLEARTYPE*/
-            0, face,
-        )
-    }
-}
-
-/// The full font set for one DPI; rebuilt on WM_DPICHANGED (the old set is
-/// deleted after the swap).
-fn make_fonts(dpi: u32) -> Fonts {
-    Fonts {
-        title: make_font(dpi, 18, 600, w!("Segoe UI Variable Display")),
-        section: make_font(dpi, 11, 600, w!("Segoe UI Variable Text")),
-        body: make_font(dpi, 15, 400, w!("Segoe UI Variable Text")),
-        body_2: make_font(dpi, 13, 400, w!("Segoe UI Variable Text")),
-        mono: make_font(dpi, 12, 400, w!("Cascadia Mono")),
-        pill: make_font(dpi, 13, 600, w!("Segoe UI Variable Text")),
-    }
-}
-
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -160,7 +85,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-// ── shared chrome rects (pure: paint and hit-test agree by construction) ──
+// shared chrome rects (pure: paint and hit-test agree by construction)
 
 fn pause_rect(ui: &Ui, label_w: i32) -> RECT {
     let s = ui.scale;
@@ -188,7 +113,7 @@ fn in_rect(rc: &RECT, pt: &POINT) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
-// ── layout ────────────────────────────────────────────────────────────────
+// layout
 
 fn relayout(ui: &mut Ui) {
     unsafe {
@@ -294,7 +219,7 @@ fn update_scrollbar(ui: &Ui) {
     }
 }
 
-// ── painting ──────────────────────────────────────────────────────────────
+// painting
 
 fn draw_text_h(hdc: HDC, s: &str, font: HFONT, color: u32, rc: &RECT) {
     unsafe {
@@ -395,7 +320,7 @@ fn paint(hwnd: HWND) {
                 th.window,
             );
 
-            // ── header ─────────────────────────────────────────────────
+            // header
             draw_text_h(
                 hdc,
                 "ultrafast",
@@ -446,7 +371,7 @@ fn paint(hwnd: HWND) {
                 th.hairline,
             );
 
-            // ── feed (centered reading column) ────────────────────────
+            // feed (centered reading column)
             let cw = content_w(ui);
             let cx = (ui.client_w - cw) / 2;
             let hdr_h = HEADER_H * s / 100;
@@ -513,7 +438,7 @@ fn paint(hwnd: HWND) {
                         dot(hdc, cx, top + lr.h / 2, th.allowed);
                         draw_text_h(
                             hdc,
-                            &format!("{}  {app}  →  {ip}", feed::ago(*t, now)),
+                            &format!("{}  {app}  \u{2192}  {ip}", feed::ago(*t, now)),
                             ui.fonts.body,
                             th.text,
                             &RECT {
@@ -547,7 +472,7 @@ fn paint(hwnd: HWND) {
                         draw_text_h(
                             hdc,
                             &format!(
-                                "{}  your new block of “{intent}” was stopping {app} — removed",
+                                "{}  your new block of \"{intent}\" was stopping {app} - removed",
                                 feed::ago(*t, now)
                             ),
                             ui.fonts.body,
@@ -568,7 +493,7 @@ fn paint(hwnd: HWND) {
                         );
                         draw_text_h(
                             hdc,
-                            &format!("{app} → {ip}"),
+                            &format!("{app} \u{2192} {ip}"),
                             ui.fonts.body,
                             th.text_2,
                             &RECT {
@@ -632,9 +557,9 @@ fn paint(hwnd: HWND) {
                 }
             }
 
-            // ── "N new ↓" pill — only while the reader is behind ──────
+            // "N new" pill - only while the reader is behind
             if ui.pending_new > 0 {
-                let label = format!("{} new ↓", ui.pending_new);
+                let label = format!("{} new \u{2193}", ui.pending_new);
                 let lw = measure(hdc, &ui.fonts.pill, &label);
                 let nrc = pill_rect(ui, lw);
                 pill(hdc, &nrc, th, in_rect(&nrc, &ui.mouse));
@@ -656,7 +581,7 @@ fn paint(hwnd: HWND) {
     }
 }
 
-// ── interaction ───────────────────────────────────────────────────────────
+// interaction
 
 fn hit_button(ui: &Ui, pt: POINT) -> Option<(usize, usize)> {
     let doc = POINT {
@@ -708,29 +633,31 @@ fn on_click(hwnd: HWND, pt: POINT) {
         hit_button(ui, pt).map(|(i, b)| Some(ui.layout[i].buttons[b].1.clone()))
     });
 
-    // Actions route through the CLI against the canonical state file, the
-    // same one the engine re-reads every tick.
+    // Actions route through self-spawned verbs against the canonical
+    // state file, the same one the engine re-reads every tick.
     let state_arg = paths::state_default().to_string_lossy().into_owned();
     match clicked {
         Some(Some(Action::KeepWorking { ip })) => {
-            run_cli(&["--unblock", &ip, "--state", &state_arg])
+            let _ = spawn_self(&["--unblock", &ip, "--state", &state_arg]);
         }
         Some(Some(Action::KeepBlocked { ip })) => {
-            run_cli(&["--reblock", &ip, "--state", &state_arg])
+            let _ = spawn_self(&["--reblock", &ip, "--state", &state_arg]);
         }
-        Some(Some(Action::BlockAgain { ip })) => run_cli(&[
-            "--block-ip",
-            &ip,
-            "--note",
-            "re-added from activity",
-            "--state",
-            &state_arg,
-        ]),
+        Some(Some(Action::BlockAgain { ip })) => {
+            let _ = spawn_self(&[
+                "--block-ip",
+                &ip,
+                "--note",
+                "re-added from activity",
+                "--state",
+                &state_arg,
+            ]);
+        }
         Some(None) => {
-            // pause pill or new-events pill — header position decides
+            // pause pill or new-events pill - header position decides
             let in_header = pt.y < HEADER_H;
             if in_header {
-                run_cli(&["--pause", "--for", "60", "--state", &state_arg]);
+                let _ = spawn_self(&["--pause", "--for", "60", "--state", &state_arg]);
             } else {
                 UI.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -751,11 +678,11 @@ fn on_click(hwnd: HWND, pt: POINT) {
     }
 }
 
-// ── data refresh ──────────────────────────────────────────────────────────
+// data refresh
 
 fn refresh_events(hwnd: HWND, count: usize) {
-    // The canonical stream the engine writes (pinned explicitly at spawn
-    // by the tray), so the reader always watches the real bus.
+    // The canonical stream the engine writes (pinned explicitly at
+    // self-spawn), so the reader always watches the real bus.
     let path = paths::events_default();
     let evs = events::recent(&path, 60 * 60, now_unix());
     UI.with(|cell| {
@@ -795,12 +722,12 @@ fn refresh_status(hwnd: HWND) {
                 .map(|u| u > now_unix())
                 .unwrap_or(false);
             if paused {
-                format!("PAUSED — {blocked} targets held, re-arms itself")
+                format!("PAUSED - {blocked} targets held, re-arms itself")
             } else {
-                format!("protecting — {blocked} targets")
+                format!("protecting - {blocked} targets")
             }
         }
-        Err(_) => "starting…".into(),
+        Err(_) => "starting...".into(),
     };
     UI.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -814,7 +741,7 @@ fn refresh_status(hwnd: HWND) {
     }
 }
 
-// ── window proc ───────────────────────────────────────────────────────────
+// window proc
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -823,6 +750,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1), // we own every pixel
+        WM_CLOSE => {
+            // Hide, don't quit: the tray owns the process lifetime, and a
+            // hidden reader is one menu click away.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
         WM_SIZE => {
             UI.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -846,7 +779,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
                 (ui.scroll_y, scroll_max(ui), ui.scale, at_bottom(ui))
             });
-            let (cur, max, scale, was_bottom) = s;
+            let (cur, max, scale, _was_bottom) = s;
             let mut next = cur;
             if msg == WM_MOUSEWHEEL {
                 let wheel = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -880,12 +813,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         clamp_scroll(ui);
                         update_scrollbar(ui);
                         if at_bottom(ui) {
-                            ui.pending_new = 0; // caught up — resume following
+                            ui.pending_new = 0; // caught up - resume following
                         }
                     }
                 }
             });
-            let _ = was_bottom;
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -992,7 +924,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_NEW_EVENTS => {
-            refresh_events(hwnd, wp.0);
+            refresh_events(hwnd, wp.0 as _);
             LRESULT(0)
         }
         WM_STATE_TICK => {
@@ -1000,7 +932,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            // The tray's Stop posts the quit; a destroyed reader alone
+            // must not take the pump down with it.
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1017,99 +950,46 @@ fn ui_page_h() -> i32 {
     })
 }
 
-// ── watchers ──────────────────────────────────────────────────────────────
+// fonts
 
-struct SendHwnd(HWND);
-unsafe impl Send for SendHwnd {}
-fn watch_events(h: SendHwnd) {
-    // The canonical stream the engine writes - not a guess from this
-    // process's directory.
-    let path = paths::events_default();
-    let boot = now_unix();
-    let mut offset: usize = 0;
-    let mut first = true;
-    loop {
-        if let Ok(mut f) = std::fs::File::open(&path) {
-            let mut text = String::new();
-            if f.read_to_string(&mut text).is_ok() {
-                if text.len() >= offset {
-                    let fresh = &text[offset..];
-                    // The startup window was already rendered by
-                    // refresh_events; the first read establishes the tail
-                    // position and reports only events from THIS session,
-                    // so history never inflates the "N new" pill.
-                    let n = if first {
-                        fresh
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
-                            .filter(|l| {
-                                serde_json::from_str::<events::Event>(l)
-                                    .map(|e| e.t() >= boot)
-                                    .unwrap_or(false)
-                            })
-                            .count()
-                    } else {
-                        fresh.lines().filter(|l| !l.trim().is_empty()).count()
-                    };
-                    offset = text.len();
-                    first = false;
-                    if n > 0 {
-                        let _ = unsafe { PostMessageW(h.0, WM_NEW_EVENTS, WPARAM(n), LPARAM(0)) };
-                    }
-                } else {
-                    offset = 0; // truncated/replaced
-                }
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
-}
-
-fn watch_state(h: SendHwnd) {
-    loop {
-        let _ = unsafe { PostMessageW(h.0, WM_STATE_TICK, WPARAM(0), LPARAM(0)) };
-        std::thread::sleep(std::time::Duration::from_secs(3));
-    }
-}
-
-// ── main ──────────────────────────────────────────────────────────────────
-
-/// True when another process in this session already holds the name.
-/// The mutex handle is intentionally leaked so it outlives the message
-/// pump; window classes are per-process, so RegisterClassW alone cannot
-/// guard against a second launch.
-fn already_running(name: PCWSTR) -> bool {
-    use windows::Win32::System::Threading::{
-        CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
-    };
-    // SYNCHRONIZE (0x00100000): enough access to ask "does it exist".
-    const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+fn make_font(dpi: u32, pt: i32, weight: i32, face: PCWSTR) -> HFONT {
     unsafe {
-        if OpenMutexW(SYNCHRONIZE, false, name).is_ok() {
-            return true;
-        }
-        CreateMutexW(None, true, name).is_ok_and(|h| !h.is_invalid())
+        let h = -((pt as i64 * dpi as i64) / 72) as i32;
+        CreateFontW(
+            h, 0, 0, 0, weight, 0, 0, 0, 1, /*DEFAULT_CHARSET*/
+            0, 0, 5, /*CLEARTYPE*/
+            0, face,
+        )
     }
 }
 
-fn main() {
+/// The full font set for one DPI; rebuilt on WM_DPICHANGED (the old set is
+/// deleted after the swap).
+fn make_fonts(dpi: u32) -> Fonts {
+    Fonts {
+        title: make_font(dpi, 18, 600, w!("Segoe UI Variable Display")),
+        section: make_font(dpi, 11, 600, w!("Segoe UI Variable Text")),
+        body: make_font(dpi, 15, 400, w!("Segoe UI Variable Text")),
+        body_2: make_font(dpi, 13, 400, w!("Segoe UI Variable Text")),
+        mono: make_font(dpi, 12, 400, w!("Cascadia Mono")),
+        pill: make_font(dpi, 13, 600, w!("Segoe UI Variable Text")),
+    }
+}
+
+// entry
+
+/// Create the activity window (hidden; gui::run shows it). The shared
+/// pump dispatches it alongside the tray's message-only window.
+pub fn create(hinst: windows::Win32::Foundation::HINSTANCE) -> HWND {
     unsafe {
-        // One window, ever; the reader must never compete with itself.
-        if already_running(w!("Local\\ultrafast-app")) {
-            std::process::exit(0);
-        }
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("ultrafast_app");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst.into(),
+            hInstance: hinst,
             lpszClassName: class_name,
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
-            std::process::exit(0); // same-process re-registration only; the
-                                   // cross-process guard is the named mutex
-        }
+        RegisterClassW(&wc);
 
         let mut rc = RECT {
             left: 0,
@@ -1129,10 +1009,10 @@ fn main() {
             rc.bottom - rc.top,
             None,
             None,
-            windows::Win32::Foundation::HINSTANCE(hinst.0),
+            hinst,
             None,
         ) else {
-            std::process::exit(0);
+            return HWND::default();
         };
 
         // Dark titlebar via DWM; the client paints the token base, so depth
@@ -1163,29 +1043,18 @@ fn main() {
                 client_h: 620,
                 pending_new: 0,
                 hover: None,
-                status: "starting…".into(),
+                status: "starting...".into(),
                 mouse: POINT::default(),
             });
         });
 
-        refresh_events(hwnd, 0);
-        refresh_status(hwnd);
         SetTimer(hwnd, TIMER_TICK, 5000, None);
-
-        let h1 = SendHwnd(hwnd);
-        std::thread::spawn(move || watch_events(h1));
-        let h2 = SendHwnd(hwnd);
-        std::thread::spawn(move || watch_state(h2));
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        loop {
-            let r = GetMessageW(&mut msg, None, 0, 0);
-            if r.0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        hwnd
     }
+}
+
+/// First paint data, called once the hwnd is registered with the pump.
+pub fn initial_refresh(hwnd: HWND) {
+    refresh_events(hwnd, 0);
+    refresh_status(hwnd);
 }

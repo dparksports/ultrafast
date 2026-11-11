@@ -377,6 +377,22 @@ fn paint(hwnd: HWND) {
             let hdr_h = HEADER_H * s / 100;
             let now = now_unix();
 
+            // quiet state: an empty feed says so instead of showing a void
+            if ui.layout.is_empty() {
+                draw_text_h(
+                    hdc,
+                    "quiet - no blocks fired and nothing changed yet",
+                    ui.fonts.body_2,
+                    th.text_3,
+                    &RECT {
+                        left: cx + DOT_D + 14 * s / 100,
+                        top: hdr_h + 18 * s / 100,
+                        right: cx + cw,
+                        bottom: hdr_h + 50 * s / 100,
+                    },
+                );
+            }
+
             for (i, lr) in ui.layout.iter().enumerate() {
                 let top = lr.y - ui.scroll_y;
                 let bottom = top + lr.h;
@@ -708,26 +724,34 @@ fn refresh_events(hwnd: HWND, count: usize) {
 
 fn refresh_status(hwnd: HWND) {
     let path = paths::state_default();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => {
-            let st: Option<serde_json::Value> = serde_json::from_str(&t).ok();
-            let blocked = st
-                .as_ref()
-                .and_then(|s| s["blocked"].as_object())
-                .map(|o| o.len())
-                .unwrap_or(0);
-            let paused = st
-                .as_ref()
-                .and_then(|s| s["paused_until_unix"].as_u64())
-                .map(|u| u > now_unix())
-                .unwrap_or(false);
-            if paused {
-                format!("PAUSED - {blocked} targets held, re-arms itself")
-            } else {
-                format!("protecting - {blocked} targets")
+    // Honesty first: if OUR engine child is not running, say so - the
+    // most common case is a plain double-click launch, whose child exits
+    // on the elevation refusal within a second, and "starting..." forever
+    // hides the one thing the user needs to know.
+    let text = if !super::engine_alive() {
+        "not protecting - engine stopped, relaunch as administrator".to_string()
+    } else {
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                let st: Option<serde_json::Value> = serde_json::from_str(&t).ok();
+                let blocked = st
+                    .as_ref()
+                    .and_then(|s| s["blocked"].as_object())
+                    .map(|o| o.len())
+                    .unwrap_or(0);
+                let paused = st
+                    .as_ref()
+                    .and_then(|s| s["paused_until_unix"].as_u64())
+                    .map(|u| u > now_unix())
+                    .unwrap_or(false);
+                if paused {
+                    format!("PAUSED - {blocked} targets held, re-arms itself")
+                } else {
+                    format!("protecting - {blocked} targets")
+                }
             }
+            Err(_) => "starting...".into(),
         }
-        Err(_) => "starting...".into(),
     };
     UI.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {

@@ -107,6 +107,23 @@ pub fn kill_engine_child() -> bool {
     killed
 }
 
+/// Is OUR engine child still running? When it is not - refused elevation,
+/// crashed, or stopped - the GUI must say so instead of "starting..."
+/// forever: the most common cause is a plain double-click launch, whose
+/// child exits on the elevation refusal within a second.
+pub fn engine_alive() -> bool {
+    let Some(lock) = ENGINE.get() else {
+        return false;
+    };
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    match guard.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
 /// Full stop from the GUI: engine child dead first, then --stop to
 /// completion (lifts every UF rule, keeps the blocked set, LOGS the stop
 /// with its reason), then the tray icon goes away and the pump quits.

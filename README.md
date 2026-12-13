@@ -133,6 +133,8 @@ It asserts, with PASS/FAIL per line and a failure-count exit code: first sync an
 
 What only a human can check: the UAC accept/decline flows, toasts, the foreground healer (block a site, browse to it), and per-monitor DPI moves.
 
-## License
+---
 
-[Apache-2.0](LICENSE) — same as the AutoCommand family.
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
